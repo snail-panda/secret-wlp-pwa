@@ -129,6 +129,7 @@
     }
   }
   $('my-library-refresh')?.addEventListener('click', refresh);
+  window.addEventListener('wlp-official-projection-auto-complete',event=>{if(event.detail?.status==='updated')void refresh();});
   refresh();
   if (typeof module !== 'undefined' && module.exports) module.exports = Object.freeze({inspect, fingerprint});
 })();

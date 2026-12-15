@@ -914,7 +914,8 @@
   // P1-B strictly read-only bridge. Exposed ONLY by the isolated shadow page.
   // It reuses the fully verified fixed-boundary library materializer above.
   // No credential, token, or session object is returned to the projection page.
-  if(document.documentElement?.dataset?.wlpP1Shadow==='1'){
+  const autoProjectionReader=document.currentScript?.dataset?.wlpAutoOfficialProjection==='1';
+  if(document.documentElement?.dataset?.wlpP1Shadow==='1'||autoProjectionReader){
     async function shadowReaderContext(){
       const api=await cloudContext();
       // On a previously unused browser, the cached session's userId cannot be
@@ -1084,7 +1085,7 @@
     void refreshSummary();
   }
   // The shadow page needs only the read-only bridge; never initialize backup/restore controls.
-  if(document.documentElement?.dataset?.wlpP1Shadow!=='1'){
+  if(document.documentElement?.dataset?.wlpP1Shadow!=='1'&&!autoProjectionReader){
     if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',bind,{once:true});else bind();
   }
 })();

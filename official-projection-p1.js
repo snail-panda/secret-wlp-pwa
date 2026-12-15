@@ -16,6 +16,7 @@
     libraryManifestHash:'ce063b04a31a345763332c2fa64a5ae2f94c2c1d8fd75bae180aef6ff5caa5b9',
     fileSha256:'f14e761c9d5ca5150fdcbe2ab23938b2130393437eea6af13b771848320f4ed1'
   });
+  const headless=document.currentScript?.dataset?.wlpAutoOfficialProjection==='1';
   const $=id=>document.getElementById(id);
   const state={inspected:null,cloudCandidate:null,active:null,busy:false,lastReport:null};
   const countLabel=(x)=>Number(x||0).toLocaleString('en-US');
@@ -23,12 +24,13 @@
   const sha=async data=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data))).map(v=>v.toString(16).padStart(2,'0')).join('');
   const req=r=>new Promise((resolve,reject)=>{r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error||new Error('IndexedDB request failed'));});
   const done=tx=>new Promise((resolve,reject)=>{tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error||new Error('IndexedDB transaction aborted'));tx.onerror=()=>reject(tx.error||new Error('IndexedDB transaction failed'));});
-  const show=(id,text)=>{$(id).textContent=String(text);};
+  const show=(id,text)=>{if(!headless)$(id).textContent=String(text);};
   const status=text=>show('status',text);
   const setBusy=busy=>{state.busy=busy;$('check').disabled=busy;$('snapshot').disabled=busy;$('lookup').disabled=busy;$('install').disabled=busy||!state.inspected;$('cloud-check').disabled=busy;$('cloud-install').disabled=busy||!state.cloudCandidate;};
   function openDb(){return new Promise((resolve,reject)=>{
-    const r=indexedDB.open(DB_NAME,DB_VERSION);
+    const r=headless?indexedDB.open(DB_NAME):indexedDB.open(DB_NAME,DB_VERSION);
     r.onupgradeneeded=()=>{
+      if(headless){try{r.transaction.abort();}catch(_){};reject(new Error('Automatic refresh cannot create or upgrade a projection DB'));return;}
       const db=r.result;
       if(!db.objectStoreNames.contains(TABLE)){
         const store=db.createObjectStore(TABLE,{keyPath:['generation','cardId']});
@@ -36,7 +38,7 @@
       }
       if(!db.objectStoreNames.contains(META))db.createObjectStore(META,{keyPath:'key'});
     };
-    r.onsuccess=()=>resolve(r.result);
+    r.onsuccess=()=>{const db=r.result;if(headless&&(db.version!==DB_VERSION||!db.objectStoreNames.contains(TABLE)||!db.objectStoreNames.contains(META))){db.close();reject(new Error('Unexpected existing Official Projection schema'));return;}resolve(db);};
     r.onerror=()=>reject(r.error||new Error('Could not open isolated projection DB'));
     r.onblocked=()=>reject(new Error('Isolated projection DB blocked by another tab'));
   });}
@@ -227,9 +229,9 @@
       tx.onerror=()=>{if(!failed)failed=tx.error||new Error('Activation transaction failed');};
     });
   }
-  async function install(){
-    const inspected=state.inspected;assert(inspected,'Inspect an approved JSON before installing');
-    let db;
+  async function install(inspected=state.inspected,guard=null){
+    assert(inspected,'Inspect an approved JSON before installing');
+    let db,stagedGeneration=null,activated=false;
     try{
       db=await openDb();const prev=await getActive(db);
       if(inspected.source==='cloud'){
@@ -245,7 +247,8 @@
       assert(!prev||prev.authorityKey===EXPECTED.candidateKey,'Different account/Authority active. Refusing to replace it');
       if(inspected.source!=='cloud')assert(!prev||prev.cursor<=EXPECTED.cursor,'Active local cursor is newer. Import refused');
       if(inspected.source!=='cloud')assert(!prev||prev.libraryManifestHash===EXPECTED.libraryManifestHash,'Different projection manifest already active. Refusing to replace it');
-      const generation=crypto.randomUUID();
+      if(guard)await guard(inspected,prev);
+      const generation=crypto.randomUUID();stagedGeneration=generation;
       const cards=inspected.data.officialCards;
       for(let i=0;i<cards.length;i+=150){
         const tx=db.transaction(TABLE,'readwrite'),store=tx.objectStore(TABLE);
@@ -263,10 +266,21 @@
         assert(live.count===0,'Outbox became pending during staging; old projection retained');
         assert(live.mirrorPresent===inspected.liveMirrorPresent,'Canonical Mirror availability changed during staging; old projection retained');
       }
-      await activate(db,prev,generation,inspected);
+      if(guard)await guard(inspected,prev);
+      await activate(db,prev,generation,inspected);activated=true;
       state.lastReport={status:'PASS',mode:inspected.source==='cloud'?'cloud-to-shadow':'manual-import',generation,cursor:inspected.checks?.cursor??614,officialCount:cards.length,fileHash:inspected.fileHash,delta:inspected.delta||null,readback};
       status(`PASS · ${countLabel(readback)} / ${countLabel(cards.length)} Official cards verified and activated in isolated IndexedDB. No live read-source cutover. Old generations retained.`);
-    }finally{db?.close();await refresh();}
+    }finally{
+      // Automatic attempts may be interrupted by a moving Cloud cursor, another tab or quota.
+      // Delete ONLY this attempt's inactive staging rows, never any prior generation.
+      if(headless&&db&&stagedGeneration&&!activated){try{await discardStaging(db,stagedGeneration);}catch(_){} }
+      db?.close();if(!headless)await refresh();
+    }
+  }
+  async function discardStaging(db,generation){
+    const tx=db.transaction([META,TABLE],'readwrite'),end=done(tx),r=tx.objectStore(META).get(ACTIVE);
+    r.onsuccess=()=>{if(r.result?.value?.generation!==generation)tx.objectStore(TABLE).delete(IDBKeyRange.bound([generation,''],[generation,'\uffff']));};
+    await end;
   }
   async function lookupWid(){
     const wid=Number($('wid').value);assert(Number.isInteger(wid)&&wid>0,'Enter a valid WordID');
@@ -285,6 +299,44 @@
     const record={format:'WLP_P1B_SHADOW_LOCAL_PROJECTION_AUDIT',version:1,createdAt:new Date().toISOString(),active:state.active,lastResult:state.lastReport,legacyLocalCompatibility:localCompatSummary(),constraints:{explicitCloudCheckOnly:true,noBackgroundSync:true,readSourceCutover:false,noCanonicalWrites:true,noLiveLocalChange:true,retainedWID4120:true,accountBindingLocalGuardOnly:true}};
     const url=URL.createObjectURL(new Blob([JSON.stringify(record,null,2)+'\n'],{type:'application/json'}));
     const a=document.createElement('a');a.href=url;a.download='p1b-audit.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+  }
+  // Headless use is restricted to the existing verified Cloud-origin projection.
+  // Review receipts are generation-bound; never invalidate a decision that a reader still needs.
+  function assertLegacyEditsCompatible(cards){
+    const raw=localStorage.getItem('wlp:local-overrides:v1');
+    const overrides=raw===null?{}:JSON.parse(raw);
+    assert(overrides&&typeof overrides==='object'&&!Array.isArray(overrides),'Legacy Local Edit map is invalid');
+    const fields={'Word':'word','IPA':'ipa','Part of Speech':'part_of_speech','Definition':'definition','Synonym(s)':'synonyms','Example Sentence':'example_sentence','Note(s)':'notes','Category':'category','Source':'source'};
+    const byWid=new Map(cards.map(e=>[String(e.card.word_id),e.effectiveContent]));
+    for(const [wid,old] of Object.entries(overrides)){
+      const content=byWid.get(wid);
+      assert(content&&old&&typeof old==='object'&&!Array.isArray(old),'Legacy Local Edit identity needs review');
+      for(const [field,key] of Object.entries(fields))if(Object.prototype.hasOwnProperty.call(old,field)){
+        assert(typeof old[field]==='string'&&old[field]===content[key],`Legacy Local Edit WID${wid} ${field} needs explicit review before a new projection generation`);
+      }
+    }
+  }
+  if(headless){
+    window.WLPOfficialProjectionAutoInstaller=Object.freeze({version:1,async run(pin,guard){
+      assert(pin&&typeof guard==='function'&&Number.isSafeInteger(pin.cursor)&&typeof pin.generation==='string','Pinned foreground projection guard required');
+      let db,active;
+      try{db=await openDb();active=await getActive(db);}finally{db?.close();}
+      assert(active?.source==='cloud'&&active.accountKey===pin.accountKey&&active.generation===pin.generation&&active.cursor<pin.cursor,'Existing account-bound stale generation required');
+      await guard();
+      const candidate=await inspectCloud();
+      assert(candidate.liveMirrorPresent&&candidate.accountKey===pin.accountKey&&candidate.baseGeneration===pin.generation&&candidate.checks.cursor===pin.cursor,'Cloud snapshot differs from the pinned synced Mirror');
+      assertLegacyEditsCompatible(candidate.data.officialCards);
+      // Nothing but the isolated projection may be written by install(). The guard
+      // is repeated before staging and immediately before the existing generation CAS.
+      await install(candidate,async(inspected,prev)=>{
+        assert(prev?.generation===pin.generation,'Projection generation changed');
+        await guard(inspected.data);
+        assertLegacyEditsCompatible(inspected.data.officialCards);
+      });
+      assert(state.lastReport?.status==='PASS'&&state.lastReport.cursor===pin.cursor,'Projection activation did not return a verified receipt');
+      return {...state.lastReport};
+    }});
+    return;
   }
   $('snapshot').addEventListener('change',async()=>{
     state.inspected=null;setBusy(true);

@@ -593,6 +593,93 @@
     return{verified,predicted,after,appliedAt,cursorAfter:committedCursor};
   }
 
+  // R1: automatic Official snapshot maintenance is independent of the Canonical receipt.
+  // Home only, foreground only, after the existing receiver reaches the end of the feed.
+  const autoProjectionBase=(()=>{try{return new URL('.',document.currentScript.src);}catch(_){return new URL('.',location.href);}})();
+  const autoProjectionLoads=new Map();
+  function loadProjectionScript(name,apiName){
+    if(autoProjectionLoads.has(name))return autoProjectionLoads.get(name);
+    const promise=new Promise((resolve,reject)=>{
+      const url=new URL(name+'?v=20261215-official-auto-r1',autoProjectionBase);
+      if(url.origin!==location.origin){reject(new Error('Unsafe projection script origin'));return;}
+      const tag=document.createElement('script');tag.src=url.href;tag.dataset.wlpAutoOfficialProjection='1';
+      tag.onload=()=>{if(window[apiName])resolve(window[apiName]);else reject(new Error('Projection API missing: '+name));};
+      tag.onerror=()=>reject(new Error('Unable to load '+name));document.head.appendChild(tag);
+    });
+    autoProjectionLoads.set(name,promise);promise.catch(()=>autoProjectionLoads.delete(name));return promise;
+  }
+  async function projectionRead(fn){
+    const p=await probeExistingDb('wlp-official-shadow-p1-v1');if(!p)return null;
+    try{if(p.version!==1||!p.objectStoreNames.contains('meta')||!p.objectStoreNames.contains('official'))throw Error('Existing Official Projection schema mismatch');return await fn(p);}finally{p.close();}
+  }
+  async function maintainOfficialProjection(a,db,cursor){
+    const foreground=()=>document.visibilityState==='visible'&&navigator.onLine!==false;
+    if(!state.defaultReceiverEnabled||state.pageKind!=='home'||new URLSearchParams(location.search).get('wlpAutoOfficialProjection')==='0'||!foreground())return null;
+    if(!navigator.locks?.request)return {status:'hold',reason:'Automatic Official refresh needs a cross-tab lock'};
+    try{
+      return await navigator.locks.request('wlp:official-projection-auto:r1',{mode:'exclusive',ifAvailable:true},async lock=>{
+        if(!lock)return {status:'other-tab-active'};
+        const control=await loadProjectionScript('wlp-official-projection-refresh-r1.js','WLPOfficialProjectionRefresh');
+        const require=(ok,msg)=>{if(!ok)throw Error(msg);};
+        const endpoint=new URL(a.config.url);
+        require(endpoint.protocol==='https:'&&!endpoint.username&&!endpoint.password&&!endpoint.search&&!endpoint.hash&&!endpoint.pathname.replace(/\//g,''),'Invalid Cloud endpoint');
+        const accountKey=await sha256('wlp-shadow-p1b|'+endpoint.origin+'|'+a.session.userId);
+        const pin=async()=>{
+          if(!foreground())return null;
+          const tx=db.transaction([META_STORE,OUTBOX_STORE],'readonly'),end=txDone(tx),m=tx.objectStore(META_STORE);
+          const [meta,cursorMeta,outbox]=await Promise.all([req(m.get(META_KEY)),req(m.get(CURSOR_KEY)),req(tx.objectStore(OUTBOX_STORE).count()),end]);
+          if(outbox!==0)return null;
+          require(meta?.userId===a.session.userId&&String(meta.deviceKey||'')===String(localStorage.getItem('wlp:device-id:v1')||'')&&meta.deviceKey,'Mirror owner/device mismatch');
+          require(meta.candidateKey===BASE.key&&meta.headVersion===BASE.head&&meta.snapshotManifestHash===BASE.manifest&&cursorMeta?.candidateKey===BASE.key&&cursorMeta.headVersion===BASE.head&&cursorMeta.snapshotManifestHash===BASE.manifest,'Mirror Authority mismatch');
+          require(Number.isSafeInteger(cursor)&&meta.materializedSyncCursor===cursor&&cursorMeta.lastSyncCursor===cursor,'Mirror cursor changed or not materialized');
+          require(/^[a-f0-9]{64}$/i.test(meta.materializedManifestHash||'')&&meta.materializedManifestHash===cursorMeta.materializedManifestHash&&Number.isSafeInteger(meta.materializedCanonicalRowCount)&&meta.materializedCanonicalRowCount===cursorMeta.materializedCanonicalRowCount,'Mirror manifest receipt mismatch');
+          return {accountKey,authorityKey:BASE.key,cursor,manifest:meta.materializedManifestHash,rowCount:meta.materializedCanonicalRowCount,deviceKey:meta.deviceKey};
+        };
+        const guard=async(pinned,library)=>{
+          const current=await pin();require(current&&Object.keys(current).every(k=>current[k]===pinned[k]),'Mirror, Outbox or foreground changed');
+          const saved=await shadowGet(SESSION_KEY),config=await shadowGet(CONFIG_KEY);
+          require(saved?.userId===a.session.userId&&new URL(config?.url||'').origin===endpoint.origin,'Saved Cloud account changed');
+          const actual=await fingerprintMirror(db);
+          require(actual.manifestHash===pinned.manifest&&actual.rowCount===pinned.rowCount,'Mirror fingerprint differs from committed receipt');
+          if(library){
+            require(library.highWaterChangeSeq===cursor,'Library snapshot cursor differs from Mirror');
+            const tables=['cards','card_content','card_classification'];
+            const tx=db.transaction(tables,'readonly'),end=txDone(tx);
+            const [cards,contents,classification]=await Promise.all([...tables.map(t=>req(tx.objectStore(t).getAll())),end]);
+            const maps=[cards,contents,classification].map(rows=>new Map(rows.filter(x=>!x.tombstone).map(x=>[String(x.rowKey),x.payload])));
+            const official=cards.filter(x=>!x.tombstone&&x.payload?.status==='active'&&x.payload?.origin_kind==='official');
+            require(official.length===library.officialCards.length,'Mirror/Cloud Official count differs');
+            for(const e of library.officialCards){
+              require(stableStringify(maps[0].get(e.cardId))===stableStringify(e.card)&&stableStringify(maps[1].get(e.cardId))===stableStringify(e.baseContent)&&stableStringify(maps[2].get(e.cardId)||null)===stableStringify(e.classification||null),'Mirror/Cloud Official card content or Classification differs');
+            }
+          }
+          const after=await pin();require(after&&Object.keys(after).every(k=>after[k]===pinned[k]),'Mirror or Outbox changed during verification');
+        };
+        const result=await control.run({foreground,pin,
+          active:()=>projectionRead(async p=>(await req(p.transaction('meta','readonly').objectStore('meta').get('active')))?.value||null),
+          changes:(from,to)=>a.fetchPaged(CHANGE_TABLE,'change_seq,table_name,row_key',`candidate_key=eq.${encodeURIComponent(BASE.key)}&head_version=eq.${BASE.head}&table_name=in.(cards,card_content,card_classification)&change_seq=gt.${from}&change_seq=lte.${to}&order=change_seq.asc`),
+          cards:async ids=>{const tx=db.transaction('cards','readonly'),end=txDone(tx),store=tx.objectStore('cards');const rows=await Promise.all([...ids.map(id=>req(store.get(id))),end]);return new Map(ids.map((id,i)=>[id,rows[i]]));},
+          prior:(generation,ids)=>projectionRead(async p=>{const tx=p.transaction('official','readonly'),end=txDone(tx),store=tx.objectStore('official');const rows=await Promise.all([...ids.map(id=>req(store.get([generation,id]))),end]);return new Set(ids.filter((_,i)=>Boolean(rows[i])));}),
+          guard,
+          install:async(pinned,verify)=>{await loadProjectionScript('canonical-account-backup.js','WLPCanonicalLibraryShadowReader');const installer=await loadProjectionScript('official-projection-p1.js','WLPOfficialProjectionAutoInstaller');require(installer.version===1,'Unrecognized Official installer');return installer.run(pinned,verify);}
+        });
+        return result;
+      });
+    }catch(error){return {status:'hold',reason:String(error?.message||error)};}
+  }
+  async function reportOfficialProjection(a,db,cursor){
+    let result;
+    try{result=await maintainOfficialProjection(a,db,cursor);}catch(error){result={status:'hold',reason:String(error?.message||error)};}
+    if(!result)return;
+    if(state.report)state.report.officialProjection=result; // never replaces a durable sync receipt
+    try{window.dispatchEvent(new CustomEvent('wlp-official-projection-auto-complete',{detail:result}));}catch(_){}
+    try{
+      if(result.status==='hold'){
+        setStatus('READY · Canonical sync complete; Official refresh deferred.',true,`cursor ${cursor} · ${result.reason} · manual My Library setup remains available.`,{forcePanel:true});
+      }else if(result.status==='updated')setStatus('PASS · Official Projection refreshed.',true,`${result.count.toLocaleString()} Official cards · cursor ${result.cursor}`);
+    }catch(_){}
+  }
+
   async function runSync({trigger='manual',expectedActionId='',receiverOnly=false}={}){
     if(state.busy){if(expectedActionId)state.pendingSourceRun={trigger,expectedActionId};else if(receiverOnly)state.pendingReceiverRun={trigger,receiverOnly:true};return null;}state.busy=true;setStatus('SYNCING · Canonical Foreground Sync v400 is running…',null,'Source outbox is preserved unless server ACK + atomic local commit both succeed.');let db=null,role='receiver',effectiveReceiverOnly=receiverOnly,recoveredPendingOutbox=false,recoveryPlan=null;
     try{
@@ -640,7 +727,7 @@
         }
       }else{
         role='receiver';const pending=await fetchChangesAfter(a,cursorBefore);
-        if(pending.length===0){const classificationRepaired=Number(classificationOverlayRepair?.classificationWrites||0),draftRepaired=Number(draftOverlayRepair?.draftWrites||0),repaired=classificationRepaired+draftRepaired,repairLabel=draftRepaired?`Draft local projection repaired from Canonical Cloud (${draftRepaired} Draft${draftRepaired===1?'':'s'}).`:classificationRepaired?`Classification local projection repaired from Canonical overlay (${classificationRepaired} row(s)).`:'No remote change was available. Nothing was written.';state.report={format:REPORT_FORMAT,version:REPORT_VERSION,appVersion:APP_VERSION,generatedAt:new Date().toISOString(),mode:REPORT_MODE,summary:{role:repaired?'receiver-projection-repair':'receiver-noop',trigger,cursorBefore,cursorAfter:cursorBefore,outboxBefore:0,outboxAfter:0,changeRows:0,classificationProjectionWrites:classificationRepaired,draftProjectionWrites:draftRepaired,blockingIssues:0,pass:true},issues:{blocking:[],warnings:[repaired?`${repairLabel} Cursor was not advanced.`:repairLabel]},invariants:{manualCloudShadowFallbackPreserved:true,noServiceWorkerSync:true}};setStatus(repaired?'PASS · Canonical local projection repaired.':'READY · No new Canonical changes to pull.',true,`cursor ${cursorBefore} · outbox 0${classificationRepaired?` · ${classificationRepaired} Classification row(s) repaired`:''}${draftRepaired?` · ${draftRepaired} Draft(s) repaired`:''}`);return clone(state.report);}
+        if(pending.length===0){const classificationRepaired=Number(classificationOverlayRepair?.classificationWrites||0),draftRepaired=Number(draftOverlayRepair?.draftWrites||0),repaired=classificationRepaired+draftRepaired,repairLabel=draftRepaired?`Draft local projection repaired from Canonical Cloud (${draftRepaired} Draft${draftRepaired===1?'':'s'}).`:classificationRepaired?`Classification local projection repaired from Canonical overlay (${classificationRepaired} row(s)).`:'No remote change was available. Nothing was written.';state.report={format:REPORT_FORMAT,version:REPORT_VERSION,appVersion:APP_VERSION,generatedAt:new Date().toISOString(),mode:REPORT_MODE,summary:{role:repaired?'receiver-projection-repair':'receiver-noop',trigger,cursorBefore,cursorAfter:cursorBefore,outboxBefore:0,outboxAfter:0,changeRows:0,classificationProjectionWrites:classificationRepaired,draftProjectionWrites:draftRepaired,blockingIssues:0,pass:true},issues:{blocking:[],warnings:[repaired?`${repairLabel} Cursor was not advanced.`:repairLabel]},invariants:{manualCloudShadowFallbackPreserved:true,noServiceWorkerSync:true}};setStatus(repaired?'PASS · Canonical local projection repaired.':'READY · No new Canonical changes to pull.',true,`cursor ${cursorBefore} · outbox 0${classificationRepaired?` · ${classificationRepaired} Classification row(s) repaired`:''}${draftRepaired?` · ${draftRepaired} Draft(s) repaired`:''}`);await reportOfficialProjection(a,db,cursorBefore);return clone(state.report);}
         changes=firstActionOnly(pending);actionId=String(changes[0]?.action_id||'');
       }
       const verified=await verifyChanges(changes);if(actionId!==verified.actionId)throw new Error('Foreground Sync action identity mismatch.');if(verified.seqMin<=cursorBefore&&role!=='receiver-reconcile')throw new Error(`Foreground Sync change sequence overlaps committed cursor ${cursorBefore}.`);
@@ -672,7 +759,7 @@
       else{setStatus(role==='source'?`PASS · ${targetLabel} ${recoveredPendingOutbox?'recovered from pending outbox':'auto-pushed'} at cursor ${committedCursor}.`:`PASS · ${targetLabel} auto-pulled at cursor ${committedCursor}.`,true,`outbox ${outboxBefore} → ${outboxAfter} · ${changes.length} change(s) · ${retry.length-sameActionRetry.length} later remote row(s) pending · manual Cloud Shadow remains available.`);}
       const pendingRemoteRows=Math.max(0,retry.length-sameActionRetry.length);
       if((role==='receiver'||role==='receiver-reconcile')&&pendingRemoteRows>0)state.pendingReceiverRun={trigger:'receiver-backlog-continue',receiverOnly:true};
-      window.dispatchEvent(new CustomEvent('wlp-canonical-auto-sync-complete',{detail:{pass:true,role,actionId,wordId:verified.wordId,localDraftId:verified.localDraftId||'',draftCardId:verified.draftCardId||'',localEditShape:verified.localEditShape||null,localEditWordId:verified.localEditWordId||'',localEditCardId:verified.localEditCardId||'',sessionId:verified.sessionId||'',eventType:verified.eventType,changeShape:verified.changeShape,actionSource:verified.actionSource,metadataRowKey:verified.metadataRowKey||'',situationRowKey:verified.situationRowKey||'',alternativeRowKey:verified.alternativeRowKey||'',linkRowKeys:verified.linkRowKeys||[],cursorAfter:committedCursor,outboxAfter,pendingRemoteChangeRows:pendingRemoteRows,recoveryBatchCompleted:Boolean(completedBatch)}}));window.dispatchEvent(new CustomEvent('wlp-canonical-review-candidate-refresh'));return clone(state.report);
+      window.dispatchEvent(new CustomEvent('wlp-canonical-auto-sync-complete',{detail:{pass:true,role,actionId,wordId:verified.wordId,localDraftId:verified.localDraftId||'',draftCardId:verified.draftCardId||'',localEditShape:verified.localEditShape||null,localEditWordId:verified.localEditWordId||'',localEditCardId:verified.localEditCardId||'',sessionId:verified.sessionId||'',eventType:verified.eventType,changeShape:verified.changeShape,actionSource:verified.actionSource,metadataRowKey:verified.metadataRowKey||'',situationRowKey:verified.situationRowKey||'',alternativeRowKey:verified.alternativeRowKey||'',linkRowKeys:verified.linkRowKeys||[],cursorAfter:committedCursor,outboxAfter,pendingRemoteChangeRows:pendingRemoteRows,recoveryBatchCompleted:Boolean(completedBatch)}}));window.dispatchEvent(new CustomEvent('wlp-canonical-review-candidate-refresh'));if(pendingRemoteRows===0&&outboxAfter===0)await reportOfficialProjection(a,db,committedCursor);return clone(state.report);
     }catch(error){
       const message=error?.message||String(error);
       if(effectiveReceiverOnly&&isTransientReceiverNetworkError(error)){
