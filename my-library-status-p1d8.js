@@ -113,12 +113,15 @@
     const flag = target.closest('[data-my-library]');
     if (flag) flag.dataset.libraryState = s.mismatch ? 'blocked' : s.ready ? 'ready' : 'setup';
   }
+  let refreshSequence=0;
   async function refresh() {
+    const sequence=++refreshSequence;
     const target = $('my-library-state');
     if (!target) return;
     target.textContent = 'Checking this browser’s saved Library…';
-    try { paint(await inspect()); }
+    try { const result=await inspect(); if(sequence===refreshSequence)paint(result); }
     catch (e) {
+      if(sequence!==refreshSequence)return;
       target.textContent = 'CHECK — Local Library status unavailable';
       const detail = $('my-library-detail');
       if (detail) detail.textContent = String(e?.message || e) + '. No data was changed.';
@@ -129,7 +132,19 @@
     }
   }
   $('my-library-refresh')?.addEventListener('click', refresh);
-  window.addEventListener('wlp-official-projection-auto-complete',event=>{if(event.detail?.status==='updated')void refresh();});
+  function paintOfficialPhase(result){
+    const target=$('my-library-auto-status');
+    if(!target)return;
+    const messages={checking:'Official refresh: checking for changes…',updating:'Official refresh: updating and verifying cards…',current:'Official refresh: up to date at the checked sync cursor.', 'no-official-change':'Official refresh: no Official card changes found. The cursors may differ.', 'not-installed':'Official refresh: initial Library setup required.', 'not-ready':'Official refresh: waiting for a verified sync state.', 'other-tab-active':'Official refresh: another tab is checking. Refresh status to re-read local counts.', 'skipped':'Official refresh: not run (disabled or not in foreground).'};
+    if(result?.status==='updated')target.textContent=`Official refresh: complete · ${result.count.toLocaleString()} cards · cursor ${result.cursor}${result.retainedLegacyEdits?` · ${result.retainedLegacyEdits} differing local edit(s) retained`:''}.`;
+    else if(result?.status==='hold')target.textContent='Official refresh: deferred · '+String(result.reason||'Review required')+'. Existing data retained.';
+    else target.textContent=messages[result?.status]||'Official refresh: not checked on this page visit yet.';
+  }
+  window.addEventListener('wlp-official-projection-auto-phase',event=>{
+    paintOfficialPhase(event.detail);
+    if(!['checking','updating'].includes(event.detail?.status))void refresh();
+  });
+  paintOfficialPhase(window.WLPOfficialProjectionRefreshStatus);
   refresh();
   if (typeof module !== 'undefined' && module.exports) module.exports = Object.freeze({inspect, fingerprint});
 })();

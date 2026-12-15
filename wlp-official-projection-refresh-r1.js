@@ -43,7 +43,7 @@ async function run(d){
  await d.guard(pinned);
  const receipt=await d.install(pinned,library=>d.guard(pinned,library));
  check(receipt?.status==='PASS'&&receipt.cursor===pin.cursor&&Number.isSafeInteger(receipt.officialCount)&&receipt.officialCount>=active.count&&receipt.readback===receipt.officialCount,'Verified activation receipt missing');
- return {status:'updated',cursor:receipt.cursor,count:receipt.officialCount,added:receipt.delta?.added??null,changed:receipt.delta?.changed??null};
+ return {status:'updated',cursor:receipt.cursor,count:receipt.officialCount,added:receipt.delta?.added??null,changed:receipt.delta?.changed??null,retainedLegacyEdits:receipt.retainedLegacyEdits??0};
 }
 return Object.freeze({run,eligible,relevant,TABLES});
 });

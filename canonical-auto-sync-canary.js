@@ -600,7 +600,7 @@
   function loadProjectionScript(name,apiName){
     if(autoProjectionLoads.has(name))return autoProjectionLoads.get(name);
     const promise=new Promise((resolve,reject)=>{
-      const url=new URL(name+'?v=20261215-official-auto-r1',autoProjectionBase);
+      const url=new URL(name+'?v=20261215-official-auto-r2',autoProjectionBase);
       if(url.origin!==location.origin){reject(new Error('Unsafe projection script origin'));return;}
       const tag=document.createElement('script');tag.src=url.href;tag.dataset.wlpAutoOfficialProjection='1';
       tag.onload=()=>{if(window[apiName])resolve(window[apiName]);else reject(new Error('Projection API missing: '+name));};
@@ -661,16 +661,24 @@
           cards:async ids=>{const tx=db.transaction('cards','readonly'),end=txDone(tx),store=tx.objectStore('cards');const rows=await Promise.all([...ids.map(id=>req(store.get(id))),end]);return new Map(ids.map((id,i)=>[id,rows[i]]));},
           prior:(generation,ids)=>projectionRead(async p=>{const tx=p.transaction('official','readonly'),end=txDone(tx),store=tx.objectStore('official');const rows=await Promise.all([...ids.map(id=>req(store.get([generation,id]))),end]);return new Set(ids.filter((_,i)=>Boolean(rows[i])));}),
           guard,
-          install:async(pinned,verify)=>{await loadProjectionScript('canonical-account-backup.js','WLPCanonicalLibraryShadowReader');const installer=await loadProjectionScript('official-projection-p1.js','WLPOfficialProjectionAutoInstaller');require(installer.version===1,'Unrecognized Official installer');return installer.run(pinned,verify);}
+          install:async(pinned,verify)=>{await loadProjectionScript('canonical-account-backup.js','WLPCanonicalLibraryShadowReader');const installer=await loadProjectionScript('official-projection-p1.js','WLPOfficialProjectionAutoInstaller');require(installer.version===2,'Unrecognized Official installer');publishOfficialPhase({status:'updating'});return installer.run(pinned,verify);}
         });
         return result;
       });
     }catch(error){return {status:'hold',reason:String(error?.message||error)};}
   }
+  function publishOfficialPhase(result){
+    // Ephemeral UI state, not a persisted sync receipt or data write.
+    window.WLPOfficialProjectionRefreshStatus=result;
+    try{window.dispatchEvent(new CustomEvent('wlp-official-projection-auto-phase',{detail:result}));}catch(_){}
+  }
   async function reportOfficialProjection(a,db,cursor){
+    if(state.pageKind!=='home')return;
+    publishOfficialPhase({status:'checking'});
     let result;
     try{result=await maintainOfficialProjection(a,db,cursor);}catch(error){result={status:'hold',reason:String(error?.message||error)};}
-    if(!result)return;
+    if(!result){publishOfficialPhase({status:'skipped'});return;}
+    publishOfficialPhase(result);
     if(state.report)state.report.officialProjection=result; // never replaces a durable sync receipt
     try{window.dispatchEvent(new CustomEvent('wlp-official-projection-auto-complete',{detail:result}));}catch(_){}
     try{

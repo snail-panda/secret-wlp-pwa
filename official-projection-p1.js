@@ -166,7 +166,7 @@
     let added=0,changed=0,unchanged=0;
     for(const e of library.officialCards){const prior=old.get(e.cardId);if(!prior)added++;else if(JSON.stringify(prior)===JSON.stringify(e))unchanged++;else changed++;}
     const fingerprint=await sha(new TextEncoder().encode(JSON.stringify({cursor:checked.cursor,libraryManifestHash:library.libraryManifestHash,sourceCanonicalManifestHash:library.sourceCanonicalManifestHash,accountKey})));
-    return{data:library,accountKey,checks:checked,baseGeneration:before?.generation||null,beforeCursor:before?.cursor??null,delta:{added,changed,unchanged,removed:0},fileHash:fingerprint,source:'cloud',liveMirrorPresent:live.mirrorPresent};
+    return{data:library,accountKey,checks:checked,baseGeneration:before?.generation||null,beforeCursor:before?.cursor??null,delta:{added,changed,unchanged,removed:0},fileHash:fingerprint,source:'cloud',liveMirrorPresent:live.mirrorPresent,priorEntries:headless?old:null};
   }
   async function inspectFile(file){
     assert(file&&file.size>0&&file.size<100*1024*1024,'Choose a Canonical Library JSON under 100 MB');
@@ -302,39 +302,54 @@
   }
   // Headless use is restricted to the existing verified Cloud-origin projection.
   // Review receipts are generation-bound; never invalidate a decision that a reader still needs.
-  function assertLegacyEditsCompatible(cards){
-    const raw=localStorage.getItem('wlp:local-overrides:v1');
+  // A legacy local edit is never deleted, merged or written by this installer.
+  // A discrepancy that existed against the SAME prior Official field is not a
+  // new conflict introduced by this generation. A changed Official field that
+  // disagrees with a local edit still requires explicit review (fail closed).
+  function assertLegacyEditsCompatible(cards,priorEntries,raw){
+    assert(localStorage.getItem('wlp:local-overrides:v1')===raw,'Legacy Local Edit map changed during refresh; retry later');
     const overrides=raw===null?{}:JSON.parse(raw);
     assert(overrides&&typeof overrides==='object'&&!Array.isArray(overrides),'Legacy Local Edit map is invalid');
     const fields={'Word':'word','IPA':'ipa','Part of Speech':'part_of_speech','Definition':'definition','Synonym(s)':'synonyms','Example Sentence':'example_sentence','Note(s)':'notes','Category':'category','Source':'source'};
-    const byWid=new Map(cards.map(e=>[String(e.card.word_id),e.effectiveContent]));
+    const byWid=new Map(cards.map(e=>[String(e.card.word_id),e]));
+    let retained=0;
     for(const [wid,old] of Object.entries(overrides)){
-      const content=byWid.get(wid);
+      const entry=byWid.get(wid),content=entry?.effectiveContent;
       assert(content&&old&&typeof old==='object'&&!Array.isArray(old),'Legacy Local Edit identity needs review');
+      let differs=false;
       for(const [field,key] of Object.entries(fields))if(Object.prototype.hasOwnProperty.call(old,field)){
-        assert(typeof old[field]==='string'&&old[field]===content[key],`Legacy Local Edit WID${wid} ${field} needs explicit review before a new projection generation`);
+        const message=`Legacy Local Edit WID${wid} ${field} needs explicit review before a new projection generation`;
+        assert(typeof old[field]==='string'&&typeof content[key]==='string',message);
+        if(old[field]===content[key])continue;
+        const prior=priorEntries?.get(entry.cardId);
+        assert(prior?.kind==='official'&&prior.cardId===entry.cardId&&prior.card?.card_id===entry.cardId&&String(prior.card?.word_id)===wid&&prior.card?.legacy_key===entry.card.legacy_key&&prior.effectiveContent?.card_id===entry.cardId&&prior.localOverride===null,message);
+        assert(typeof prior.effectiveContent[key]==='string'&&prior.effectiveContent[key]===content[key],message);
+        differs=true;
       }
+      if(differs)retained++;
     }
+    return retained;
   }
   if(headless){
-    window.WLPOfficialProjectionAutoInstaller=Object.freeze({version:1,async run(pin,guard){
+    window.WLPOfficialProjectionAutoInstaller=Object.freeze({version:2,async run(pin,guard){
       assert(pin&&typeof guard==='function'&&Number.isSafeInteger(pin.cursor)&&typeof pin.generation==='string','Pinned foreground projection guard required');
       let db,active;
       try{db=await openDb();active=await getActive(db);}finally{db?.close();}
       assert(active?.source==='cloud'&&active.accountKey===pin.accountKey&&active.generation===pin.generation&&active.cursor<pin.cursor,'Existing account-bound stale generation required');
+      const legacyRaw=localStorage.getItem('wlp:local-overrides:v1');
       await guard();
       const candidate=await inspectCloud();
       assert(candidate.liveMirrorPresent&&candidate.accountKey===pin.accountKey&&candidate.baseGeneration===pin.generation&&candidate.checks.cursor===pin.cursor,'Cloud snapshot differs from the pinned synced Mirror');
-      assertLegacyEditsCompatible(candidate.data.officialCards);
+      const retainedLegacyEdits=assertLegacyEditsCompatible(candidate.data.officialCards,candidate.priorEntries,legacyRaw);
       // Nothing but the isolated projection may be written by install(). The guard
       // is repeated before staging and immediately before the existing generation CAS.
       await install(candidate,async(inspected,prev)=>{
         assert(prev?.generation===pin.generation,'Projection generation changed');
         await guard(inspected.data);
-        assertLegacyEditsCompatible(inspected.data.officialCards);
+        assertLegacyEditsCompatible(inspected.data.officialCards,candidate.priorEntries,legacyRaw);
       });
       assert(state.lastReport?.status==='PASS'&&state.lastReport.cursor===pin.cursor,'Projection activation did not return a verified receipt');
-      return {...state.lastReport};
+      return {...state.lastReport,retainedLegacyEdits};
     }});
     return;
   }
