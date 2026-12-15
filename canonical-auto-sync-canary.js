@@ -20,7 +20,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION='1.8.6.400-account-restore-receiver-v1';
+  const APP_VERSION='1.8.6.400-account-restore-receiver-r3';
   const REPORT_FORMAT='WLP_CANONICAL_FOREGROUND_SYNC',REPORT_VERSION=1,REPORT_MODE='foreground-sync-draft-promote';
   const RECEIVER_FLAG='wlpAutoSyncReceiverCanary';
   const RECEIVER_DISABLE_FLAG='wlpAutoSyncReceiver';
@@ -72,7 +72,7 @@
     const box=document.createElement('details');
     box.id='wlp-auto-sync-canary-box';box.open=state.auditEnabled;
     box.style.cssText='box-sizing:border-box;position:static;max-width:100%;min-width:0;margin:0 0 12px;padding:8px 12px;background:#f5f8f3;border:1px solid rgba(31,55,39,.24);border-radius:10px;font:13px/1.4 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1c2d22;overflow-wrap:anywhere;';
-    box.innerHTML='<summary style="cursor:pointer;font-weight:600;padding:4px 0;">Cloud sync details</summary><div style="padding-top:6px" aria-live="polite"><strong style="display:block;font-size:12px">Canonical Foreground Sync · v400</strong><div id="wlp-auto-sync-canary-status" style="margin-top:4px">Waiting…</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><button id="wlp-auto-sync-canary-export" type="button" disabled>Export JSON</button></div><div id="wlp-auto-sync-canary-detail" style="margin-top:7px;font-size:12px;opacity:.82"></div></div>';
+    box.innerHTML='<summary style="cursor:pointer;font-weight:600;padding:4px 0;">Cloud sync details</summary><div style="padding-top:6px" aria-live="polite"><strong style="display:block;font-size:12px">Canonical Foreground Sync · v400 R3</strong><div id="wlp-auto-sync-canary-status" style="margin-top:4px">Waiting…</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><button id="wlp-auto-sync-canary-export" type="button" disabled>Export JSON</button></div><div id="wlp-auto-sync-canary-detail" style="margin-top:7px;font-size:12px;opacity:.82"></div></div>';
     const main=document.querySelector('main');if(main){main.prepend(box);}else{document.body.prepend(box);}
     state.panel=box;state.panelSummary=box.querySelector('summary');state.status=box.querySelector('#wlp-auto-sync-canary-status');state.detail=box.querySelector('#wlp-auto-sync-canary-detail');state.exportButton=box.querySelector('#wlp-auto-sync-canary-export');
     state.exportButton.style.cssText='font:inherit;padding:6px 8px;border:1px solid #aeb9b1;border-radius:8px;background:#f7faf7;color:#1c2d22;';state.exportButton.addEventListener('click',exportReport);updateExportButton();
@@ -125,7 +125,12 @@
   async function fetchHead(a){const rows=await a.fetchPaged('wlp_canonical_authority_heads','candidate_key,head_version,snapshot_manifest_hash,canonical_row_count,migration_version','order=promoted_at.desc');if(rows.length!==1)throw new Error(`Expected one ACTIVE Authority Head, found ${rows.length}.`);return rows[0];}
   async function fetchChangesAfter(a,cursor){return a.fetchPaged(CHANGE_TABLE,'change_seq,candidate_key,head_version,table_name,row_key,operation,changed_fields,mutation_id,action_id,device_key,payload_hash,payload,tombstone,server_at',`change_seq=gt.${Number(cursor||0)}&order=change_seq.asc`);}
   async function fetchChangesForAction(a,actionId){return a.fetchPaged(CHANGE_TABLE,'change_seq,candidate_key,head_version,table_name,row_key,operation,changed_fields,mutation_id,action_id,device_key,payload_hash,payload,tombstone,server_at',`action_id=eq.${encodeURIComponent(actionId)}&order=change_seq.asc`);}
-  async function fetchChangesForTable(a,tableName){return a.fetchPaged(CHANGE_TABLE,'change_seq,candidate_key,head_version,table_name,row_key,operation,changed_fields,mutation_id,action_id,device_key,payload_hash,payload,tombstone,server_at',`table_name=eq.${encodeURIComponent(tableName)}&order=change_seq.asc`);}
+  async function fetchChangesForTable(a,tableName,restoreBoundary=null){
+    const bound=restoreBoundary===null?'':`&candidate_key=eq.${encodeURIComponent(BASE.key)}&head_version=eq.${BASE.head}&change_seq=lte.${restoreBoundary.cursor}`;
+    const rows=await a.fetchPaged(CHANGE_TABLE,'change_seq,candidate_key,head_version,table_name,row_key,operation,changed_fields,mutation_id,action_id,device_key,payload_hash,payload,tombstone,server_at',`table_name=eq.${encodeURIComponent(tableName)}${bound}&order=change_seq.asc`);
+    if(restoreBoundary&&rows.some(x=>x.table_name!==tableName||x.candidate_key!==BASE.key||Number(x.head_version)!==BASE.head||!Number.isSafeInteger(Number(x.change_seq))||Number(x.change_seq)>restoreBoundary.cursor))throw Error('Account Restore overlay feed escaped committed boundary.');
+    return rows;
+  }
   function latestChangePerRow(rows){const map=new Map();for(const row of Array.isArray(rows)?rows:[]){const key=String(row?.row_key||'');if(!key)continue;const prev=map.get(key);if(!prev||Number(row?.change_seq||0)>Number(prev?.change_seq||0))map.set(key,row);}return[...map.values()];}
   async function fetchMutationsForAction(a,actionId){return a.fetchPaged(MUTATION_TABLE,'mutation_id,device_key,action_id,table_name,row_key,status,result,received_at,applied_at',`action_id=eq.${encodeURIComponent(actionId)}&order=received_at.asc`);}
   async function fetchAck(a,actionId){const rows=await a.fetchPaged(ACK_TABLE,'action_id,device_key,candidate_key,head_version,mutation_ids,status,acknowledged_at,result',`action_id=eq.${encodeURIComponent(actionId)}`);return rows[0]||null;}
@@ -464,15 +469,45 @@
     else if(eventType==='review_removed'&&targetState!=='neutral')throw new Error(`review_removed event does not converge to neutral state (${targetState}).`);
     return{changeShape:'state-event',stateChange,eventChange,sessionChange:null,metadataChange:null,eventType,targetState,actionId,wordId,sessionId:'',actionSource,expectedMutations:2,seqMax:Math.max(...changes.map(x=>Number(x.change_seq||0))),seqMin:Math.min(...changes.map(x=>Number(x.change_seq||0)))};
   }
-  async function reconcileClassificationOverlayProjection(a,db,meta,cursorMeta,{force=false}={}){
-    const [cardRows,contentRows,classificationRows]=await Promise.all([fetchChangesForTable(a,'cards'),fetchChangesForTable(a,'card_content'),fetchChangesForTable(a,'card_classification')]);
-    const latestCards=latestChangePerRow(cardRows),latestContents=latestChangePerRow(contentRows),latestClassifications=latestChangePerRow(classificationRows);
+  // R3: applyLocal already committed and verified the Account Restore mirror.
+  // Compatibility projection repair must not rewrite that mirror or its cursor receipt.
+  async function assertCommittedRestore(db,boundary){
+    const tx=db.transaction(META_STORE,'readonly'),end=txDone(tx),store=tx.objectStore(META_STORE);
+    const [m,c]=await Promise.all([req(store.get(META_KEY)),req(store.get(CURSOR_KEY)),end]);
+    if(!m||!c||m.userId!==boundary.userId||m.deviceKey!==boundary.deviceKey||m.candidateKey!==BASE.key||c.candidateKey!==BASE.key||m.headVersion!==BASE.head||c.headVersion!==BASE.head||m.snapshotManifestHash!==BASE.manifest||c.snapshotManifestHash!==BASE.manifest||m.lastSyncCursor!==boundary.cursor||m.materializedSyncCursor!==boundary.cursor||c.lastSyncCursor!==boundary.cursor||m.materializedManifestHash!==boundary.manifest||c.materializedManifestHash!==boundary.manifest||m.materializedCanonicalRowCount!==boundary.rowCount||c.materializedCanonicalRowCount!==boundary.rowCount)throw Error('Account Restore committed mirror receipt changed. Retry foreground sync.');
+  }
+  async function verifiedRestoreOverlayRows(db,table,rows){
+    if(!rows.length)return [];
+    const tx=db.transaction(table,'readonly'),end=txDone(tx),store=tx.objectStore(table);
+    const local=await Promise.all(rows.map(row=>req(store.get(String(row.row_key)))));await end;
+    return rows.map((row,i)=>{const m=local[i];if(!m||m.payloadHash!==row.payload_hash||Boolean(m.tombstone)!==Boolean(row.tombstone))throw Error('Account Restore overlay differs from committed mirror: '+table+'/'+row.row_key);return {...row,payload:clone(m.payload)};});
+  }
+  async function repairAccountRestoreProjections(a,db,meta,cursorMeta,local){
+    const boundary={cursor:local.cursorAfter,manifest:local.after.manifestHash,rowCount:local.after.rowCount,userId:meta.userId,deviceKey:meta.deviceKey};
+    await assertCommittedRestore(db,boundary);
+    const classification=await reconcileClassificationOverlayProjection(a,db,meta,cursorMeta,{force:true,restoreBoundary:boundary});
+    await assertCommittedRestore(db,boundary);
+    const draft=await reconcileDraftOverlayProjection(a,db,meta,cursorMeta,{force:true,restoreBoundary:boundary});
+    const actual=await fingerprintMirror(db);
+    if(actual.manifestHash!==boundary.manifest||actual.rowCount!==boundary.rowCount)throw Error('Account Restore mirror changed during compatibility projection repair.');
+    await assertCommittedRestore(db,boundary);
+    return {classification,draft};
+  }
+  async function reconcileClassificationOverlayProjection(a,db,meta,cursorMeta,{force=false,restoreBoundary=null}={}){
+    const [cardRows,contentRows,classificationRows]=await Promise.all([fetchChangesForTable(a,'cards',restoreBoundary),fetchChangesForTable(a,'card_content',restoreBoundary),fetchChangesForTable(a,'card_classification',restoreBoundary)]);
+    const latestCards=latestChangePerRow(cardRows),latestContents=latestChangePerRow(contentRows);let latestClassifications=latestChangePerRow(classificationRows);
     if(!latestCards.length&&!latestContents.length&&!latestClassifications.length)return{mirrorWrites:0,classificationWrites:0,changedKeys:[]};
+    if(restoreBoundary){
+      await Promise.all([verifiedRestoreOverlayRows(db,'cards',latestCards),verifiedRestoreOverlayRows(db,'card_content',latestContents)]);
+      latestClassifications=await verifiedRestoreOverlayRows(db,'card_classification',latestClassifications);
+      await assertCommittedRestore(db,restoreBoundary);
+    }else{
     const tx=db.transaction(['cards','card_content','card_classification'],'readwrite');
     for(const row of latestCards)tx.objectStore('cards').put({rowKey:String(row.row_key),payloadHash:String(row.payload_hash||''),tombstone:Boolean(row.tombstone),payload:clone(row.payload)});
     for(const row of latestContents)tx.objectStore('card_content').put({rowKey:String(row.row_key),payloadHash:String(row.payload_hash||''),tombstone:Boolean(row.tombstone),payload:clone(row.payload)});
     for(const row of latestClassifications)tx.objectStore('card_classification').put({rowKey:String(row.row_key),payloadHash:String(row.payload_hash||''),tombstone:Boolean(row.tombstone),payload:clone(row.payload)});
     await txDone(tx);
+    }
 
     const cardsTx=db.transaction('cards','readonly'),allCards=await req(cardsTx.objectStore('cards').getAll());await txDone(cardsTx);
     const legacyByCardId=new Map();for(const card of Array.isArray(allCards)?allCards:[]){if(card?.tombstone)continue;const legacy=String(card?.payload?.legacy_key||'');if(/^wid:\d+$/.test(legacy))legacyByCardId.set(String(card.rowKey||''),legacy);}
@@ -487,11 +522,13 @@
       if(!same){local.records[legacy]=next;changedKeys.push(legacy);}
     }
     if(changedKeys.length){localStorage.setItem(STORAGE_KEY,JSON.stringify(local));window.dispatchEvent(new CustomEvent('wlp-classification-metadata-changed',{detail:{source:'canonical-receiver',changedKeys}}));}
+    if(!restoreBoundary){
     const mirror=await fingerprintMirror(db),stamp=new Date().toISOString(),metaTx=db.transaction(META_STORE,'readwrite'),metaStore=metaTx.objectStore(META_STORE);
     metaStore.put({...meta,materializedManifestHash:mirror.manifestHash,materializedCanonicalRowCount:mirror.rowCount,materializedAt:stamp,revisionSource:'wlp_sync_changes_v1-classification-overlay-repair'});
     metaStore.put({...(cursorMeta||{}),key:CURSOR_KEY,materializedManifestHash:mirror.manifestHash,materializedCanonicalRowCount:mirror.rowCount});
     await txDone(metaTx);
-    return{mirrorWrites:latestCards.length+latestContents.length+latestClassifications.length,classificationWrites:changedKeys.length,changedKeys};
+    }
+    return{mirrorWrites:restoreBoundary?0:latestCards.length+latestContents.length+latestClassifications.length,classificationWrites:changedKeys.length,changedKeys};
   }
 
   function readLocalDraftProjection(){try{const rows=JSON.parse(localStorage.getItem(DRAFT_STORAGE_KEY)||'[]');return Array.isArray(rows)?rows.filter(x=>x&&typeof x==='object'):[];}catch(_){return[];}}
@@ -526,14 +563,15 @@
     const card=cardRow.payload;if(String(card.status||'')!=='draft'||String(card.origin_kind||'')!=='personal'||String(card.legacy_key||'')!==`draft:${String(card.origin_ref||'')}`)return{written:false,localId:'',reason:'not-draft'};
     return mergeCanonicalDraftIntoLocal(card,contentChange.payload||{});
   }
-  async function reconcileDraftOverlayProjection(a,db,meta,cursorMeta,{force=false}={}){
-    const [cardRows,contentRows]=await Promise.all([fetchChangesForTable(a,'cards'),fetchChangesForTable(a,'card_content')]),latestCards=latestChangePerRow(cardRows),latestContents=latestChangePerRow(contentRows);
-    if(latestCards.length||latestContents.length){const tx=db.transaction(['cards','card_content'],'readwrite');for(const row of latestCards)tx.objectStore('cards').put({rowKey:String(row.row_key),payloadHash:String(row.payload_hash||''),tombstone:Boolean(row.tombstone),payload:clone(row.payload)});for(const row of latestContents)tx.objectStore('card_content').put({rowKey:String(row.row_key),payloadHash:String(row.payload_hash||''),tombstone:Boolean(row.tombstone),payload:clone(row.payload)});await txDone(tx);}
+  async function reconcileDraftOverlayProjection(a,db,meta,cursorMeta,{force=false,restoreBoundary=null}={}){
+    const [cardRows,contentRows]=await Promise.all([fetchChangesForTable(a,'cards',restoreBoundary),fetchChangesForTable(a,'card_content',restoreBoundary)]),latestCards=latestChangePerRow(cardRows),latestContents=latestChangePerRow(contentRows);
+    if(restoreBoundary){await Promise.all([verifiedRestoreOverlayRows(db,'cards',latestCards),verifiedRestoreOverlayRows(db,'card_content',latestContents)]);await assertCommittedRestore(db,restoreBoundary);}
+    else if(latestCards.length||latestContents.length){const tx=db.transaction(['cards','card_content'],'readwrite');for(const row of latestCards)tx.objectStore('cards').put({rowKey:String(row.row_key),payloadHash:String(row.payload_hash||''),tombstone:Boolean(row.tombstone),payload:clone(row.payload)});for(const row of latestContents)tx.objectStore('card_content').put({rowKey:String(row.row_key),payloadHash:String(row.payload_hash||''),tombstone:Boolean(row.tombstone),payload:clone(row.payload)});await txDone(tx);}
     const cardsTx=db.transaction(['cards','card_content'],'readonly'),cardsReq=cardsTx.objectStore('cards').getAll(),contentsReq=cardsTx.objectStore('card_content').getAll(),[allCards,allContents]=await Promise.all([req(cardsReq),req(contentsReq)]);await txDone(cardsTx);
     const contentById=new Map((Array.isArray(allContents)?allContents:[]).filter(x=>x&&!x.tombstone&&x.payload).map(x=>[String(x.rowKey||''),x.payload])),changedLocalIds=[],deletedLocalIds=[],promotedLocalIds=[];
     for(const cardRow of Array.isArray(allCards)?allCards:[]){if(!cardRow||!cardRow.payload)continue;const card=cardRow.payload,localId=String(card.origin_ref||''),wordId=String(card.word_id??''),content=contentById.get(String(cardRow.rowKey||''));if(localId&&/^\d+$/.test(wordId)&&String(card.status||'')==='active'&&String(card.origin_kind||'')==='official'&&String(card.legacy_key||'')===`wid:${wordId}`&&String(content?.migration_source||'')==='draft-canonical-promote'){const result=promoteCanonicalDraftFromLocal(localId,wordId);if(result.written)promotedLocalIds.push(localId);continue;}if(String(card.status||'')!=='draft'||String(card.origin_kind||'')!=='personal'||!localId||String(card.legacy_key||'')!==`draft:${localId}`)continue;if(cardRow.tombstone||String(card.deleted_at||'')){const result=removeCanonicalDraftFromLocal(localId);if(result.written)deletedLocalIds.push(localId);continue;}if(!content)continue;const result=mergeCanonicalDraftIntoLocal(card,content,{force});if(result.written)changedLocalIds.push(result.localId);}
-    const mirror=await fingerprintMirror(db),stamp=new Date().toISOString(),metaTx=db.transaction(META_STORE,'readwrite'),metaStore=metaTx.objectStore(META_STORE);metaStore.put({...meta,materializedManifestHash:mirror.manifestHash,materializedCanonicalRowCount:mirror.rowCount,materializedAt:stamp,revisionSource:'wlp_sync_changes_v1-draft-overlay-repair'});metaStore.put({...(cursorMeta||{}),key:CURSOR_KEY,materializedManifestHash:mirror.manifestHash,materializedCanonicalRowCount:mirror.rowCount});await txDone(metaTx);
-    return{mirrorWrites:latestCards.length+latestContents.length,draftWrites:changedLocalIds.length+deletedLocalIds.length+promotedLocalIds.length,changedLocalIds,deletedLocalIds,promotedLocalIds};
+    if(!restoreBoundary){const mirror=await fingerprintMirror(db),stamp=new Date().toISOString(),metaTx=db.transaction(META_STORE,'readwrite'),metaStore=metaTx.objectStore(META_STORE);metaStore.put({...meta,materializedManifestHash:mirror.manifestHash,materializedCanonicalRowCount:mirror.rowCount,materializedAt:stamp,revisionSource:'wlp_sync_changes_v1-draft-overlay-repair'});metaStore.put({...(cursorMeta||{}),key:CURSOR_KEY,materializedManifestHash:mirror.manifestHash,materializedCanonicalRowCount:mirror.rowCount});await txDone(metaTx);}
+    return{mirrorWrites:restoreBoundary?0:latestCards.length+latestContents.length,draftWrites:changedLocalIds.length+deletedLocalIds.length+promotedLocalIds.length,changedLocalIds,deletedLocalIds,promotedLocalIds};
   }
 
   function readLocalOverrides(){try{const value=JSON.parse(localStorage.getItem(LOCAL_OVERRIDE_STORAGE_KEY)||'{}');return value&&typeof value==='object'&&!Array.isArray(value)?value:{};}catch(_){return{};}}
@@ -689,7 +727,7 @@
   }
 
   async function runSync({trigger='manual',expectedActionId='',receiverOnly=false}={}){
-    if(state.busy){if(expectedActionId)state.pendingSourceRun={trigger,expectedActionId};else if(receiverOnly)state.pendingReceiverRun={trigger,receiverOnly:true};return null;}state.busy=true;setStatus('SYNCING · Canonical Foreground Sync v400 is running…',null,'Source outbox is preserved unless server ACK + atomic local commit both succeed.');let db=null,role='receiver',effectiveReceiverOnly=receiverOnly,recoveredPendingOutbox=false,recoveryPlan=null;
+    if(state.busy){if(expectedActionId)state.pendingSourceRun={trigger,expectedActionId};else if(receiverOnly)state.pendingReceiverRun={trigger,receiverOnly:true};return null;}state.busy=true;setStatus('SYNCING · Canonical Foreground Sync v400 R3 is running…',null,'Source outbox is preserved unless server ACK + atomic local commit both succeed.');let db=null,role='receiver',effectiveReceiverOnly=receiverOnly,recoveredPendingOutbox=false,recoveryPlan=null;
     try{
       if(receiverOnly&&!expectedActionId&&!state.auditEnabled&&/^receiver-.*-(?:load-default|foreground-resume)$/.test(trigger)&&await unconfiguredBrowser())return null;
       const a=await cloudContext();db=await openDb();const meta=await getMeta(db,META_KEY),cursorMeta=await getMeta(db,CURSOR_KEY),outbox=await getAllOutbox(db),cursorBefore=Math.max(Number(meta?.materializedSyncCursor??meta?.lastSyncCursor??0),Number(cursorMeta?.lastSyncCursor||0));
@@ -742,8 +780,8 @@
       const outboxBefore=outbox.length,local=await applyLocal(db,changes,meta,cursorMeta,role==='source'||role==='receiver-reconcile',sourceRows,{cursorFloor:role==='receiver-reconcile'?cursorBefore:0,preserveCursor:role==='receiver-reconcile'}),committedCursor=Number(local.cursorAfter||verified.seqMax||0);
       let restoreClassificationRepair=null,restoreDraftRepair=null;
       if(verified.changeShape==='account-restore'){
-        restoreClassificationRepair=await reconcileClassificationOverlayProjection(a,db,meta,cursorMeta,{force:true});
-        restoreDraftRepair=await reconcileDraftOverlayProjection(a,db,meta,cursorMeta,{force:true});
+        const repair=await repairAccountRestoreProjections(a,db,meta,cursorMeta,local);
+        restoreClassificationRepair=repair.classification;restoreDraftRepair=repair.draft;
       }
       const outboxAfter=(await getAllOutbox(db)).length,cardRow=verified.cardChange?await getRow(db,'cards',verified.cardChange.row_key):null,contentRow=verified.contentChange?await getRow(db,'card_content',verified.contentChange.row_key):null,stateRow=verified.stateChange?await getRow(db,'learning_state',verified.stateChange.row_key):null,eventRow=verified.eventChange?await getRow(db,'learning_events',verified.eventChange.row_key):null,sessionRow=verified.sessionChange?await getRow(db,'learning_sessions',verified.sessionChange.row_key):null,metadataRow=verified.metadataChange?await getRow(db,'card_learning_metadata',verified.metadataChange.row_key):null,situationRow=verified.situationChange?await getRow(db,'learning_situations',verified.situationChange.row_key):null,alternativeRow=verified.alternativeChange?await getRow(db,'learning_alternatives',verified.alternativeChange.row_key):null,classificationRow=verified.classificationChange?await getRow(db,'card_classification',verified.classificationChange.row_key):null,linkRows=verified.linkChanges?.length?await Promise.all(verified.linkChanges.map(x=>getRow(db,'learning_alternative_situations',x.row_key))):[];
       const ackRaw=await a.rest(`rpc/${CURSOR_ACK_RPC}`,{method:'POST',body:{p_device_key:String(meta.deviceKey||''),p_change_seq:committedCursor}}),cursorAck=Array.isArray(ackRaw.data)?ackRaw.data[0]:ackRaw.data;
