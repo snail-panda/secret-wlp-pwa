@@ -66,16 +66,18 @@
   function lastReceiptSummary(){const r=state.lastReceipt,s=r?.summary||{};if(!r)return'';const cursor=(s.cursorBefore!=null&&s.cursorAfter!=null)?`cursor ${s.cursorBefore} → ${s.cursorAfter}`:`cursor ${s.cursorAfter??'?'}`;const target=s.wordId?`WID${s.wordId} ${s.eventType||''}`.trim():(s.sessionId?`${s.sessionOnlyShape==='ai-session'?'AI':'Standard'} session ${s.sessionId}`:(s.eventType||s.role||'sync'));return`Last Sync · ${s.role||'sync'} · ${target} · ${cursor} · ${r.generatedAt||''}`;}
   function updateExportButton(){if(!state.exportButton)return;const report=exportableReport();state.exportButton.disabled=!report;state.exportButton.textContent=report&&report===state.lastReceipt&&!isMeaningfulReport(state.report)&&state.report?.summary?.pass!==false?'Export Last Sync JSON':'Export JSON';}
   function detailWithLastReceipt(detail=''){const last=state.auditEnabled?lastReceiptSummary():'';return[detail,last].filter(Boolean).join(' · ');}
+  // UI-only revision: no floating overlay; diagnostics remain available in normal page flow.
   function makePanel(){
     if(state.panel)return;
-    const box=document.createElement('section');
-    box.id='wlp-auto-sync-canary-box';box.setAttribute('aria-live','polite');
-    box.style.cssText='position:fixed;z-index:100001;left:8px;top:max(8px,env(safe-area-inset-top));width:min(390px,calc(100vw - 16px));max-height:46vh;overflow:auto;background:#fff;border:1px solid rgba(31,55,39,.24);border-radius:12px;box-shadow:0 10px 28px rgba(0,0,0,.16);padding:10px 12px;font:13px/1.35 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1c2d22';
-    box.innerHTML='<strong style="display:block;font-size:13px">Canonical Foreground Sync · v400</strong><div id="wlp-auto-sync-canary-status" style="margin-top:4px">Waiting…</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><button id="wlp-auto-sync-canary-export" type="button" disabled>Export JSON</button></div><div id="wlp-auto-sync-canary-detail" style="margin-top:7px;font-size:12px;opacity:.82"></div>';
-    document.body.appendChild(box);state.panel=box;state.status=box.querySelector('#wlp-auto-sync-canary-status');state.detail=box.querySelector('#wlp-auto-sync-canary-detail');state.exportButton=box.querySelector('#wlp-auto-sync-canary-export');
+    const box=document.createElement('details');
+    box.id='wlp-auto-sync-canary-box';box.open=state.auditEnabled;
+    box.style.cssText='box-sizing:border-box;position:static;max-width:100%;min-width:0;margin:0 0 12px;padding:8px 12px;background:#f5f8f3;border:1px solid rgba(31,55,39,.24);border-radius:10px;font:13px/1.4 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1c2d22;overflow-wrap:anywhere;';
+    box.innerHTML='<summary style="cursor:pointer;font-weight:600;padding:4px 0;">Cloud sync details</summary><div style="padding-top:6px" aria-live="polite"><strong style="display:block;font-size:12px">Canonical Foreground Sync · v400</strong><div id="wlp-auto-sync-canary-status" style="margin-top:4px">Waiting…</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><button id="wlp-auto-sync-canary-export" type="button" disabled>Export JSON</button></div><div id="wlp-auto-sync-canary-detail" style="margin-top:7px;font-size:12px;opacity:.82"></div></div>';
+    const main=document.querySelector('main');if(main){main.prepend(box);}else{document.body.prepend(box);}
+    state.panel=box;state.panelSummary=box.querySelector('summary');state.status=box.querySelector('#wlp-auto-sync-canary-status');state.detail=box.querySelector('#wlp-auto-sync-canary-detail');state.exportButton=box.querySelector('#wlp-auto-sync-canary-export');
     state.exportButton.style.cssText='font:inherit;padding:6px 8px;border:1px solid #aeb9b1;border-radius:8px;background:#f7faf7;color:#1c2d22;';state.exportButton.addEventListener('click',exportReport);updateExportButton();
   }
-  function setStatus(text,ok=null,detail='',options={}){if(!state.panel&&!state.auditEnabled&&!options.forcePanel)return;makePanel();state.status.textContent=text;state.status.style.fontWeight=ok===null?'500':'700';state.status.style.color=ok===true?'#18794e':ok===false?'#b42318':'#1c2d22';state.detail.textContent=detailWithLastReceipt(detail);updateExportButton();}
+  function setStatus(text,ok=null,detail='',options={}){if(!state.panel&&!state.auditEnabled&&!options.forcePanel)return;makePanel();state.status.textContent=text;state.status.style.fontWeight=ok===null?'500':'700';state.status.style.color=ok===true?'#18794e':ok===false?'#b42318':'#1c2d22';state.panelSummary.textContent=ok===false?'Cloud sync needs attention · Details':ok===true?'Cloud sync · Details':'Cloud sync · Details';state.panelSummary.style.color=state.status.style.color;state.detail.textContent=detailWithLastReceipt(detail);updateExportButton();}
   function exportReport(){const report=exportableReport();if(!report)return;const now=Date.now();state.suppressResumeUntil=now+EXPORT_RESUME_GUARD_MS;state.lastReceiverRequestAt=now;if(state.resumeTimer){clearTimeout(state.resumeTimer);state.resumeTimer=null;}const blob=new Blob([JSON.stringify(report,null,2)],{type:'application/json;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=`wlp-canonical-foreground-sync-${report.summary?.role||'audit'}-${String(report.generatedAt||new Date().toISOString()).replace(/[:.]/g,'-')}.json`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),0);}
 
   function openDb(){return new Promise((res,rej)=>{let upgrading=false;const r=indexedDB.open(DB_NAME,DB_VERSION);r.onupgradeneeded=()=>{upgrading=true;try{r.transaction.abort();}catch(_){}};r.onsuccess=()=>{const db=r.result;if(upgrading){db.close();rej(new Error('wlp-cloud-v1 is not already installed at schema v1.'));return;}const required=[...CANONICAL_TABLES,META_STORE,OUTBOX_STORE],missing=required.filter(s=>!db.objectStoreNames.contains(s));if(missing.length){db.close();rej(new Error(`Missing IndexedDB store(s): ${missing.join(', ')}`));return;}res(db);};r.onerror=()=>rej(r.error||new Error('Could not open wlp-cloud-v1.'));r.onblocked=()=>rej(new Error('Opening wlp-cloud-v1 is blocked by another WLP tab.'));});}
@@ -87,6 +89,31 @@
   async function shadowGet(key){const db=await openShadowDb();try{const tx=db.transaction(SHADOW_META,'readonly'),v=await req(tx.objectStore(SHADOW_META).get(key));await txDone(tx);return v||null;}finally{db.close();}}
   async function shadowPut(value){const db=await openShadowDb();try{const tx=db.transaction(SHADOW_META,'readwrite');tx.objectStore(SHADOW_META).put(value);await txDone(tx);}finally{db.close();}}
   async function authRequest(config,path,body){const headers={'Content-Type':'application/json',apikey:config.publishableKey};const response=await fetch(`${config.url}${path}`,{method:'POST',headers,body:JSON.stringify(body)}),text=await response.text();let data=null;try{data=text?JSON.parse(text):null;}catch{data=text;}if(!response.ok)throw new Error(data?.msg||data?.message||data?.error_description||data?.error||`Supabase Auth request failed (${response.status}).`);return data;}
+  // Only passive default receiver checks may defer a genuinely unconfigured browser.
+  // Existing databases, source actions, explicit audit and real storage faults are not masked.
+  function probeExistingDb(name){return new Promise((resolve,reject)=>{
+    let absent=false;const r=indexedDB.open(name);
+    r.onupgradeneeded=event=>{if(event.oldVersion===0){absent=true;try{r.transaction.abort();}catch(error){reject(error);}}else{try{r.transaction.abort();}catch(_){}reject(new Error('Unexpected database upgrade during setup check.'));}};
+    r.onsuccess=()=>{if(absent){r.result.close();reject(new Error('Unexpected database creation during setup check.'));}else resolve(r.result);};
+    r.onerror=()=>{if(absent&&r.error?.name==='AbortError')resolve(null);else reject(r.error||new Error('Could not check existing WLP database.'));};
+    r.onblocked=()=>reject(new Error('Checking existing WLP database is blocked by another tab.'));
+  });}
+  async function unconfiguredBrowser(){
+    // databases() is a read-only fast path where supported; older WebKit falls back to abort-on-create.
+    let names=null;
+    if(typeof indexedDB.databases==='function'){try{names=new Set((await indexedDB.databases()).map(x=>x.name));}catch(_){}}
+    if(names?.has(DB_NAME))return false;
+    if(!names){const canonical=await probeExistingDb(DB_NAME);if(canonical){canonical.close();return false;}}
+    if(names&&!names.has(SHADOW_DB))return true;
+    const shadow=await probeExistingDb(SHADOW_DB);if(!shadow)return true;
+    try{
+      if(!shadow.objectStoreNames.contains(SHADOW_META))return false;
+      const tx=shadow.transaction(SHADOW_META,'readonly'),done=txDone(tx),store=tx.objectStore(SHADOW_META);
+      const [config,saved]=await Promise.all([req(store.get(CONFIG_KEY)),req(store.get(SESSION_KEY)),done]);
+      // A configured or partially initialized Cloud account must still expose genuine setup errors.
+      return !config&&!saved;
+    }finally{shadow.close();}
+  }
   async function cloudContext(){
     const config=await shadowGet(CONFIG_KEY),saved=await shadowGet(SESSION_KEY);if(!config?.url||!config?.publishableKey)throw new Error('Supabase configuration is missing. Open Cloud Shadow and configure it first.');if(!saved?.accessToken||!saved?.refreshToken||!saved?.userId)throw new Error('Saved Supabase session is missing. Open Cloud Shadow and sign in first.');let session=saved;
     if(Number(session.expiresAt||0)<=Date.now()+60000){const data=await authRequest(config,'/auth/v1/token?grant_type=refresh_token',{refresh_token:session.refreshToken}),expiresIn=Math.max(60,Number(data.expires_in||3600));session={key:SESSION_KEY,accessToken:data.access_token,refreshToken:data.refresh_token,userId:data.user?.id||session.userId,email:data.user?.email||session.email||'',expiresAt:Date.now()+expiresIn*1000,savedAt:new Date().toISOString()};if(!session.userId)throw new Error('Supabase refresh did not return a user ID.');await shadowPut(session);}
@@ -569,6 +596,7 @@
   async function runSync({trigger='manual',expectedActionId='',receiverOnly=false}={}){
     if(state.busy){if(expectedActionId)state.pendingSourceRun={trigger,expectedActionId};else if(receiverOnly)state.pendingReceiverRun={trigger,receiverOnly:true};return null;}state.busy=true;setStatus('SYNCING · Canonical Foreground Sync v400 is running…',null,'Source outbox is preserved unless server ACK + atomic local commit both succeed.');let db=null,role='receiver',effectiveReceiverOnly=receiverOnly,recoveredPendingOutbox=false,recoveryPlan=null;
     try{
+      if(receiverOnly&&!expectedActionId&&!state.auditEnabled&&/^receiver-.*-(?:load-default|foreground-resume)$/.test(trigger)&&await unconfiguredBrowser())return null;
       const a=await cloudContext();db=await openDb();const meta=await getMeta(db,META_KEY),cursorMeta=await getMeta(db,CURSOR_KEY),outbox=await getAllOutbox(db),cursorBefore=Math.max(Number(meta?.materializedSyncCursor??meta?.lastSyncCursor??0),Number(cursorMeta?.lastSyncCursor||0));
       if(String(meta?.candidateKey||'')!==BASE.key||Number(meta?.headVersion||0)!==BASE.head||String(meta?.snapshotManifestHash||'')!==BASE.manifest)throw new Error('Foreground Sync requires ACTIVE Authority v3.');
       let classificationOverlayRepair=null,draftOverlayRepair=null;if(state.pageKind==='classification'&&effectiveReceiverOnly)classificationOverlayRepair=await reconcileClassificationOverlayProjection(a,db,meta,cursorMeta);if(['draft-new','drafts','draft-edit'].includes(state.pageKind)&&effectiveReceiverOnly)draftOverlayRepair=await reconcileDraftOverlayProjection(a,db,meta,cursorMeta);
