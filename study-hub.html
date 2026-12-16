@@ -18,6 +18,7 @@
   <link rel="stylesheet" href="./study-hub.css?v=20261006-s7-recent-history-controls-v186377">
   <link rel="stylesheet" href="./ai-study-ui.css?v=20260920-s7-ai-ui-v18653-r1">
   <link rel="stylesheet" href="./study-options.css?v=20260918-s7-options-v18624">
+  <link rel="stylesheet" href="./external-practice.css?v=20261215-r1">
   <link rel="stylesheet" href="./page-bottom-nav.css?v=20260918-s7-v18627">
   <style id="stage7-bottom-nav-critical-lock">
     .stage7-page-bottom-nav{position:fixed!important;z-index:85!important;left:50%!important;right:auto!important;top:auto!important;bottom:0!important;transform:translateX(-50%)!important;width:min(100%,760px)!important;max-width:100vw!important;margin:0!important;}
@@ -138,6 +139,26 @@
           <label class="study-session-size"><span>Session size</span><select id="study-session-size"><option value="1">1 experience</option><option value="3">3 experiences</option><option value="5">5 experiences</option><option value="10" selected>10 experiences</option><option value="20">20 experiences</option></select></label>
           <div class="study-eligibility" id="study-eligibility" aria-live="polite"><strong>Loading…</strong><span>Checking available card material.</span></div>
         </div>
+        <details id="wlp-external-practice">
+          <summary>Practice with external AI <small>Copy or share a prompt · ChatGPT, Claude, Gemini, or another AI</small></summary>
+          <div class="wlp-external-body">
+            <p>Choose cards and a practice format. WLP assembles the prompt locally; no AI request or learning record is created here.</p>
+            <label>Vocabulary source<select id="wlp-external-source"><option value="current">Current source above (Review / Deck / Range / Study Set)</option><option value="custom">Choose multiple decks</option></select></label>
+            <input id="wlp-external-decks" hidden type="text" placeholder="e.g. 12, 18, 25–28" aria-label="Deck numbers or ranges">
+            <div class="wlp-external-row"><label>Card limit<select id="wlp-external-limit"><option>10</option><option>20</option><option selected>50</option><option>100</option><option>200</option></select></label><button id="wlp-external-load" type="button">Load cards</button></div>
+            <p id="wlp-external-status" role="status" aria-live="polite">Waiting for the WLP library to load…</p>
+            <div class="wlp-external-row"><span id="wlp-external-count">0 cards selected</span><button id="wlp-external-all" type="button">Select all shown</button><button id="wlp-external-none" type="button">Clear selection</button></div>
+            <div id="wlp-external-cards" class="wlp-external-cards"></div>
+            <label>Practice format<select id="wlp-external-mode"><option value="conversation">Conversation</option><option value="listening">Listening</option><option value="speaking">Speaking</option><option value="writing">Writing</option><option value="reading">Reading</option></select></label>
+            <label>Topic (optional)<input id="wlp-external-topic" placeholder="Anime, media, everyday life…"></label>
+            <label>Additional instructions (optional)<textarea id="wlp-external-guidance" rows="2" placeholder="Difficulty, feedback style, session length…"></textarea></label>
+            <label style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="wlp-external-examples"> Include card examples (longer prompt)</label>
+            <p>Only the selected words, part of speech, definitions and optional examples are included, along with your instructions. Copy or share only to a service you trust.</p>
+            <div class="wlp-external-row"><button class="primary" id="wlp-external-copy" type="button" disabled>Copy prompt</button><button id="wlp-external-share" type="button" disabled>Share…</button><button id="wlp-external-generate" type="button" disabled>Preview / regenerate</button></div>
+            <label>Prompt preview (editable)<textarea id="wlp-external-output" rows="5" placeholder="Copy, share, or preview to generate the prompt."></textarea></label>
+            <p>Paste the prompt into your AI of choice. Start voice mode there for conversation or listening if supported. External results are not automatically synced back to WLP.</p>
+          </div>
+        </details>
         <p class="study-standard-session-limit-note study-standard-only"><strong>Session size is an upper limit.</strong> Your session may be shorter if fewer eligible entries are available.</p>
         <div class="study-standard-session-default study-standard-only" id="study-standard-session-default">
           <label for="study-standard-remember-session-size"><input id="study-standard-remember-session-size" type="checkbox"><span id="study-standard-session-default-label">Use current choice as my Standard Practice default</span></label>
@@ -480,7 +501,8 @@
   <script src="./wlp-stage7-e7a-session-owner-gate.js?v=s7-e7a-g4-owner-proof-source-off-20261021"></script>
   <script src="./wlp-stage7-e7a-paired-witness.js?v=s7-e7a-paired-witness-source-off-20261021"></script>
   <script src="./wlp-stage7-g4-foreground-sync.js?v=s7-g4-foreground-20261017"></script>
-  <script src="./study-hub.js?v=g4-e7a-scoped-receiver-bootstrap-20261021"></script>
+  <script src="./external-practice.js?v=20261215-r1"></script>
+  <script src="./study-hub.js?v=20261215-external-practice-r1"></script>
   <script src="./ai-study-ui.js?v=20261006-v186376-practice-copy-cleanup"></script>
   <script src="./study-options.js?v=20261006-s7-drawer-clarifiers-v186378"></script>
   <script src="./pwa-register.js?v=20260918-s7-v18627"></script>

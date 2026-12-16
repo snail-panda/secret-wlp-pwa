@@ -1,0 +1,22 @@
+#wlp-external-practice{margin:12px 0 0;padding:0;border:1px solid #b9cfc0;border-radius:14px;background:#f8fcf8;color:#315b46;min-width:0}
+#wlp-external-practice summary{padding:13px 14px;cursor:pointer;font-weight:700;font-size:.87rem;line-height:1.45}
+#wlp-external-practice summary small{display:block;margin:3px 0 0 17px;font-weight:400;color:#587567;font-size:.72rem}
+.wlp-external-body{padding:0 13px 14px;display:grid;gap:10px;min-width:0;font-size:.78rem}
+.wlp-external-body p{margin:0;line-height:1.45;color:#526b5d}
+.wlp-external-body label:not(.wlp-external-cards label){display:grid;gap:4px;min-width:0;font-weight:650}
+.wlp-external-body input:not([type=checkbox]),.wlp-external-body select,.wlp-external-body textarea{box-sizing:border-box;min-width:0;width:100%;max-width:100%;border:1px solid #b7cbbd;border-radius:8px;background:#fff;color:#284d3b;padding:9px;font:inherit;font-size:16px}
+.wlp-external-body [hidden]{display:none!important}
+.wlp-external-body button{border:1px solid #a9c4b3;border-radius:9px;background:white;color:#315b46;padding:9px 11px;font:inherit;font-weight:700;cursor:pointer;min-height:40px}
+.wlp-external-body button:disabled{opacity:.5;cursor:default}
+.wlp-external-body button.primary{background:#315b46;border-color:#315b46;color:white}
+.wlp-external-row{display:flex;gap:7px;flex-wrap:wrap;align-items:end}
+.wlp-external-row>label{flex:1 1 140px}
+.wlp-external-cards{max-height:220px;overflow:auto;border:1px solid #d7e4db;background:#fff;border-radius:8px;overscroll-behavior:contain}
+.wlp-external-cards:empty{display:none}
+.wlp-external-cards label{display:flex;align-items:center;gap:9px;padding:8px;border-bottom:1px solid #edf3ee;cursor:pointer;min-width:0;overflow-wrap:anywhere}
+.wlp-external-cards input{flex:none;accent-color:#315b46;width:17px;height:17px}
+.wlp-external-cards small{display:block;font-size:.68rem;font-weight:400;color:#698477}
+#wlp-external-output{min-height:110px;resize:vertical;line-height:1.35}
+#wlp-external-status{border-left:3px solid #8eb79d;padding:5px 8px;background:#eef5ef;overflow-wrap:anywhere}
+#wlp-external-count{font-weight:700}
+@media(max-width:480px){.wlp-external-body{padding:0 10px 12px}.wlp-external-row button{flex:1 1 auto}}

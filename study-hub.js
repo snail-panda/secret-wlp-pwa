@@ -4098,6 +4098,24 @@
       rowByWordId = new Map(rows.map(row => [clean(row.WordID), row]).filter(([wordId]) => wordId));
       reviewByWordId = await readReviewMap();
       setDefaults();
+      // External practice consumes the already selected Study library, never starts a Study session.
+      try {
+        window.WLPExternalPractice?.mount(({custom,deckText}) => {
+          if (custom) {
+            const selected = new Set(window.WLPExternalPractice.parseDecks(deckText, availableDeckNumbers()));
+            return {rows:rows.filter(row => selected.has(Number(row['Batch #']))), label:'Selected decks ('+selected.size+')'};
+          }
+          let selectedRows = [];
+          if (sourceMode === 'review') selectedRows = rows.filter(row => reviewByWordId.has(clean(row.WordID)));
+          else if (sourceMode === 'deck') selectedRows = rows.filter(row => Number(row['Batch #']) === clampDeck($('study-deck').value));
+          else if (sourceMode === 'range') {
+            let a=clampDeck($('study-range-start').value), b=clampDeck($('study-range-end').value);
+            if(a>b)[a,b]=[b,a];
+            selectedRows=rows.filter(row=>Number(row['Batch #'])>=a&&Number(row['Batch #'])<=b);
+          } else if (sourceMode === 'study-set') selectedRows=(temporaryStudySet?.items||[]).map(item=>rowByWordId.get(item.wordId)).filter(Boolean);
+          return {rows:selectedRows,label:sourceLabel()};
+        });
+      } catch (error) { console.warn('External practice unavailable',error); }
       const openedContinueContext = await openRequestedContinueContext();
       const requestedSession = new URLSearchParams(location.search).get('session');
       if (!openedContinueContext && requestedSession) showSavedSession(requestedSession);
