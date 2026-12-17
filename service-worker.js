@@ -10,6 +10,9 @@ const CORE = [
   './global-search.html',
   './global-search.css',
   './global-search.js',
+  './word-index.html',
+  './word-index.css',
+  './word-index.js',
   './deck-browser.html',
   './deck-browser.css',
   './deck-browser.js',
@@ -145,6 +148,32 @@ self.addEventListener('fetch', event => {
         }
       })
     );
+    return;
+  }
+
+  // Word Index requests the published master network-first, so a new vocabulary
+  // release is visible on its first online visit. Keep the usual Study caching unchanged.
+  if (url.pathname.endsWith('/flashcards/wlp/wlp-flashcard-master.tsv') &&
+      url.searchParams.get('wordIndex') === '1') {
+    event.respondWith(caches.open(CACHE_NAME).then(async cache => {
+      try {
+        const response = await fetch(request, { cache: 'no-store' });
+        if (response.ok) {
+          await cache.put(request, response.clone()).catch(() => {});
+          return response;
+        }
+        throw new Error('Master unavailable');
+      } catch (_) {
+        const cached = await cache.match(request) ||
+          await cache.match('./flashcards/wlp/wlp-flashcard-master.tsv');
+        if (!cached) return new Response('Master unavailable', {status: 503});
+        const headers = new Headers(cached.headers);
+        headers.delete('Content-Encoding');
+        headers.delete('Content-Length');
+        headers.set('X-WLP-Index-Cache', '1');
+        return new Response(cached.body, {status: cached.status, headers});
+      }
+    }));
     return;
   }
 

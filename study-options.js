@@ -1024,6 +1024,7 @@
       try { return new URL(link.href, location.href).pathname.endsWith('/global-search.html'); }
       catch (_) { return false; }
     }) || makeLink('global-search.html', 'Search', '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></svg>');
+    const wordIndex = findLink('word-index.html') || makeLink('word-index.html', 'Word Index', '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 10h16M4 15h10M4 20h16"/></svg>');
     const study = findLink('deck-browser.html') || makeLink('deck-browser.html', 'Study', '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5c3.2-.8 5.9-.2 8 1.7v12c-2.1-1.9-4.8-2.5-8-1.7v-12ZM20 5.5c-3.2-.8-5.9-.2-8 1.7v12c2.1-1.9 4.8-2.5 8-1.7v-12Z"/></svg>');
     const setDrawerCopy = (link, title, detail) => {
       if (!link) return;
@@ -1076,9 +1077,9 @@
     const motto = nav.querySelector('.drawer-motto');
 
     // Normalize the current-page highlight too; older static menus may carry a stale class.
-    [home, search, study, practice, review, progress, drafts, editor, backup, links].filter(Boolean).forEach(item => item.classList.remove('is-current'));
+    [home, search, wordIndex, study, practice, review, progress, drafts, editor, backup, links].filter(Boolean).forEach(item => item.classList.remove('is-current'));
     const currentPath = location.pathname.replace(/\/+$/, '') || '/';
-    const currentItem = [home, search, study, practice, review, progress, drafts, editor, backup, links].filter(Boolean).find(item => {
+    const currentItem = [home, search, wordIndex, study, practice, review, progress, drafts, editor, backup, links].filter(Boolean).find(item => {
       try { return new URL(item.href, location.href).pathname.replace(/\/+$/, '') === currentPath; }
       catch (_) { return false; }
     });
@@ -1095,6 +1096,7 @@
     const ordered = [
       home,
       search,
+      wordIndex,
       study,
       studyOptions,
       practice,
