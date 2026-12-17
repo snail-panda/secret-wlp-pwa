@@ -357,7 +357,9 @@
     #deck-nav-links .deck-home-link:hover {
       color: #274d34; background: rgba(84,112,70,.08); border-color: rgba(63,94,58,.42);
     }
+    #progress-back-link .progress-return-icon { transform: translateY(2px); }
     @media (max-width: 560px) {
+      #progress-back-link .progress-return-icon { transform: translateY(4px); }
       .voice-control { gap: 4px; }
       .voice-detail { max-width: 110px; font-size: .76rem; }
       #deck-nav-links { column-gap: 10px !important; grid-template-columns: 1fr auto 1fr !important; padding: 0 8px; }
@@ -636,7 +638,7 @@
   <div class="study-footer-nav">
   <div id="progress-back-link" style="display:none;">
     <span style="display:inline-flex;align-items:center;gap:4px;vertical-align:middle;color:var(--wlp-green-800,#345d48);">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" style="flex:none;display:block;transform:translateY(1.5px);">
+      <svg class="progress-return-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" style="flex:none;display:block;">
         <path d="M9 9 4 14l5 5M4 14h10a5 5 0 0 0 0-10"></path>
       </svg>
       <a href="../../legacy-home.html#progress">Back to Progress</a>
