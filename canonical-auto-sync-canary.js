@@ -20,7 +20,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION='1.8.6.400-account-restore-receiver-r3';
+  const APP_VERSION='1.8.6.400-account-restore-receiver-r4';
   const REPORT_FORMAT='WLP_CANONICAL_FOREGROUND_SYNC',REPORT_VERSION=1,REPORT_MODE='foreground-sync-draft-promote';
   const RECEIVER_FLAG='wlpAutoSyncReceiverCanary';
   const RECEIVER_DISABLE_FLAG='wlpAutoSyncReceiver';
@@ -72,7 +72,7 @@
     const box=document.createElement('details');
     box.id='wlp-auto-sync-canary-box';box.open=state.auditEnabled;
     box.style.cssText='box-sizing:border-box;position:static;max-width:100%;min-width:0;margin:0 0 12px;padding:8px 12px;background:#f5f8f3;border:1px solid rgba(31,55,39,.24);border-radius:10px;font:13px/1.4 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1c2d22;overflow-wrap:anywhere;';
-    box.innerHTML='<summary style="cursor:pointer;font-weight:600;padding:4px 0;">Cloud sync details</summary><div style="padding-top:6px" aria-live="polite"><strong style="display:block;font-size:12px">Canonical Foreground Sync · v400 R3</strong><div id="wlp-auto-sync-canary-status" style="margin-top:4px">Waiting…</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><button id="wlp-auto-sync-canary-export" type="button" disabled>Export JSON</button></div><div id="wlp-auto-sync-canary-detail" style="margin-top:7px;font-size:12px;opacity:.82"></div></div>';
+    box.innerHTML='<summary style="cursor:pointer;font-weight:600;padding:4px 0;">Cloud sync details</summary><div style="padding-top:6px" aria-live="polite"><strong style="display:block;font-size:12px">Canonical Foreground Sync · v400 R4</strong><div id="wlp-auto-sync-canary-status" style="margin-top:4px">Waiting…</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><button id="wlp-auto-sync-canary-export" type="button" disabled>Export JSON</button></div><div id="wlp-auto-sync-canary-detail" style="margin-top:7px;font-size:12px;opacity:.82"></div></div>';
     const main=document.querySelector('main');if(main){main.prepend(box);}else{document.body.prepend(box);}
     state.panel=box;state.panelSummary=box.querySelector('summary');state.status=box.querySelector('#wlp-auto-sync-canary-status');state.detail=box.querySelector('#wlp-auto-sync-canary-detail');state.exportButton=box.querySelector('#wlp-auto-sync-canary-export');
     state.exportButton.style.cssText='font:inherit;padding:6px 8px;border:1px solid #aeb9b1;border-radius:8px;background:#f7faf7;color:#1c2d22;';state.exportButton.addEventListener('click',exportReport);updateExportButton();
@@ -330,6 +330,82 @@
       if(String(oldLink?.payload?.situation_id||'')===String(newLink?.payload?.situation_id||''))throw new Error('Alternative-link switch must target a different Situation.');
     }
     return{shape,actionId:actionIds[0],eventMutation,sessionMutation,metadataMutation,situationMutation,alternativeMutation,classificationMutation,linkMutations,cardMutation,contentMutation,eventType};
+  }
+
+
+  // R4: a source action is not a proof that every preceding Cloud action was
+  // materialized. Inspect the ordered feed, verify complete earlier actions,
+  // and retain the whole outbox until each predecessor is committed in order.
+  const r4Scope=(row,remote)=>{
+    const p=(remote?row.payload:(row.payload||row.patch))||{},table=String(remote?row.table_name:row.tableName),key=String(remote?row.row_key:row.rowKey);
+    if(!table||!key||key==='undefined')throw new Error('R4 cannot prove action row identity.');
+    const tokens=new Set([identity(table,key)]);
+    const add=(k,v)=>{if(v!=null&&String(v))tokens.add(k+':'+String(v));};
+    add('card',p.card_id||p.cardId);add('word',p.word_id||p.wordId||p.legacy_word_id);add('session',p.session_id||p.sessionId||p.source_session_id);
+    add('situation',p.situation_id);add('alternative',p.alternative_id);
+    if(/^wid:\d+$/.test(String(p.legacy_key||'')))add('word',String(p.legacy_key).slice(4));
+    if(['cards','card_content','card_classification','card_local_overrides','card_learning_metadata','learning_state'].includes(table))add('card',key);
+    if(table==='learning_sessions')add('session',key);
+    if(table==='learning_situations')add('situation',key);
+    if(table==='learning_alternatives')add('alternative',key);
+    if(![...tokens].some(x=>!x.includes('\u0000')))throw new Error('R4 action scope is not independently identifiable.');
+    return tokens;
+  };
+  function r4AssertDisjoint(remoteRows,outbox){
+    const pending=new Set(outbox.map(x=>String(x.actionId||''))),tokens=new Set(outbox.flatMap(x=>[...r4Scope(x,false)]));
+    for(const row of remoteRows){
+      if(pending.has(String(row.action_id||'')))throw new Error('R4 predecessor is another locally pending action; preserve outbox for review.');
+      if([...r4Scope(row,true)].some(x=>tokens.has(x)))throw new Error('R4 predecessor overlaps staged changes; preserve outbox for review.');
+    }
+  }
+  async function r4CompletePrefix(a,pending,cursor){
+    const first=firstActionOnly(pending);
+    if(!first.length)throw new Error('R4 ordered Cloud feed has no complete first action.');
+    let previous=cursor;
+    for(const row of first){const n=Number(row.change_seq);if(!Number.isSafeInteger(n)||n<=previous)throw new Error('R4 Cloud feed is not strictly ordered.');previous=n;}
+    const full=await fetchChangesForAction(a,String(first[0].action_id));
+    if(stableStringify(full)!==stableStringify(first))throw new Error('R4 Cloud action is incomplete or interleaved; no cursor advance.');
+    return first;
+  }
+  async function r4VerifyLedger(a,rows){
+    const actionId=String(rows[0]?.action_id||''),ack=await fetchAck(a,actionId),mutations=await fetchMutationsForAction(a,actionId);
+    const ids=rows.map(x=>String(x.mutation_id||'')).sort();
+    if(!actionId||ids.some(x=>!x)||new Set(ids).size!==ids.length||ack?.status!=='applied'||String(ack.action_id)!==actionId||String(ack.candidate_key)!==BASE.key||Number(ack.head_version)!==BASE.head||!Array.isArray(ack.mutation_ids)||stableStringify(ack.mutation_ids.map(String).sort())!==stableStringify(ids)||mutations.length!==rows.length||stableStringify(mutations.filter(x=>x.status==='applied').map(x=>String(x.mutation_id)).sort())!==stableStringify(ids))throw new Error('R4 action ledger / ACK differs; no cursor advance.');
+    for(const row of rows){const m=mutations.find(x=>String(x.mutation_id)===String(row.mutation_id));if(String(m.action_id)!==actionId||String(m.table_name)!==String(row.table_name)||String(m.row_key)!==String(row.row_key))throw Error('R4 action ledger row identity differs.');}
+  }
+  async function r4VerifyPredecessor(a,db,rows,outbox){
+    r4AssertDisjoint(rows,outbox);
+    const v=await verifyChanges(rows);await r4VerifyLedger(a,rows);
+    if(v.changeShape==='account-restore'){
+      const cardMap=new Map(rows.filter(x=>x.table_name==='cards').map(x=>[String(x.row_key),x.payload]));
+      for(const row of rows){
+        if(!['cards','card_content','card_classification'].includes(row.table_name)||row.tombstone)throw new Error('R4 non-Official Restore requires separate review before source push.');
+        const card=cardMap.get(String(row.row_key))||(await getRow(db,'cards',String(row.row_key)))?.payload;
+        if(!card||card.status!=='active'||card.origin_kind!=='official'||String(card.card_id)!==String(row.row_key)||String(row.payload?.card_id)!==String(row.row_key)||!/^wid:\d+$/.test(String(card.legacy_key||'')))throw new Error('R4 cannot prove Official Restore card identity.');
+      }
+    }
+    return v;
+  }
+  async function r4DrainBeforeSource(a,db,meta,cursorMeta,outbox,targetAction,{mustFind=false}={}){
+    let count=0;
+    for(let steps=0;steps<100;steps++){
+      const cursor=Number(meta.materializedSyncCursor??meta.lastSyncCursor??0);
+      if(Number(cursorMeta?.lastSyncCursor)!==cursor)throw new Error('R4 inconsistent local cursor; no source advance.');
+      const pending=await fetchChangesAfter(a,cursor);
+      if(!pending.length){if(mustFind)throw new Error('R4 acknowledged source action missing from ordered feed.');return{meta,cursorMeta,count};}
+      const first=await r4CompletePrefix(a,pending,cursor);
+      if(String(first[0].action_id)===targetAction)return{meta,cursorMeta,count,first};
+      if(mustFind&&!pending.some(x=>String(x.action_id)===targetAction))throw new Error('R4 acknowledged source action is outside the ordered feed.');
+      const verified=await r4VerifyPredecessor(a,db,first,outbox);
+      const applied=await applyLocal(db,first,meta,cursorMeta,false,[],{cursorFloor:cursor,pinnedOutbox:outbox});
+      // Official publication restores need only their own Classification
+      // projections; never force unrelated Draft or Local Edit migrations.
+      if(verified.changeShape==='account-restore')for(const row of first)if(row.table_name==='card_classification')await materializeClassificationLocal(db,row);
+      meta=await getMeta(db,META_KEY);cursorMeta=await getMeta(db,CURSOR_KEY);
+      if(Number(meta.materializedSyncCursor)!==applied.cursorAfter||Number(cursorMeta.lastSyncCursor)!==applied.cursorAfter)throw new Error('R4 predecessor receipt changed.');
+      count+=first.length;
+    }
+    throw new Error('R4 preceding action limit reached; preserved pending source for a later retry.');
   }
 
   async function verifyChanges(changes){
@@ -599,10 +675,17 @@
     state.records[legacy]=next;localStorage.setItem(STORAGE_KEY,JSON.stringify(state));
     window.dispatchEvent(new CustomEvent('wlp-classification-metadata-changed',{detail:{source:'canonical-receiver',changedKeys:[legacy]}}));
   }
-  async function applyLocal(db,changes,meta,cursorMeta,isSource,outboxMutations,{cursorFloor=0,preserveCursor=false}={}){
+  async function applyLocal(db,changes,meta,cursorMeta,isSource,outboxMutations,{cursorFloor=0,preserveCursor=false,pinnedOutbox=null}={}){
     const verified=await verifyChanges(changes),predicted=await predictMaterialized(db,changes),appliedAt=new Date().toISOString(),committedCursor=preserveCursor?Number(cursorFloor||0):Math.max(Number(cursorFloor||0),Number(verified.seqMax||0));
     const restoreStores=verified.changeShape==='account-restore'?[...new Set((verified.restoreChanges||[]).map(x=>String(x.table_name||'')).filter(x=>CANONICAL_TABLES.includes(x)))]:[];
     const stores=[...new Set([...restoreStores,...(verified.cardChange?['cards']:[]),...(verified.contentChange?['card_content']:[]),...(verified.stateChange?['learning_state']:[]),...(verified.eventChange?['learning_events']:[]),...(verified.sessionChange?['learning_sessions']:[]),...(verified.metadataChange?['card_learning_metadata']:[]),...(verified.situationChange?['learning_situations']:[]),...(verified.alternativeChange?['learning_alternatives']:[]),...(verified.classificationChange?['card_classification']:[]),...((verified.linkChanges?.length)?['learning_alternative_situations']:[]),META_STORE,OUTBOX_STORE])],tx=db.transaction(stores,'readwrite');
+    const finished=txDone(tx);
+    if(pinnedOutbox!==null){
+      try{
+        const m=tx.objectStore(META_STORE),[liveMeta,liveCursor,liveOutbox]=await Promise.all([req(m.get(META_KEY)),req(m.get(CURSOR_KEY)),req(tx.objectStore(OUTBOX_STORE).getAll())]);
+        if(stableStringify(liveMeta)!==stableStringify(meta)||stableStringify(liveCursor)!==stableStringify(cursorMeta)||stableStringify(liveOutbox)!==stableStringify(pinnedOutbox))throw new Error('R4 local receipt or outbox changed before commit.');
+      }catch(error){try{tx.abort();}catch(_){}await finished.catch(()=>{});throw error;}
+    }
     if(verified.changeShape==='account-restore')for(const change of verified.restoreChanges||[]){const table=String(change.table_name||'');if(CANONICAL_TABLES.includes(table))tx.objectStore(table).put({rowKey:String(change.row_key),payloadHash:String(change.payload_hash),tombstone:Boolean(change.tombstone),payload:clone(change.payload)});}
     if(verified.cardChange)tx.objectStore('cards').put({rowKey:String(verified.cardChange.row_key),payloadHash:String(verified.cardChange.payload_hash),tombstone:Boolean(verified.cardChange.tombstone),payload:clone(verified.cardChange.payload)});
     if(verified.contentChange)tx.objectStore('card_content').put({rowKey:String(verified.contentChange.row_key),payloadHash:String(verified.contentChange.payload_hash),tombstone:Boolean(verified.contentChange.tombstone),payload:clone(verified.contentChange.payload)});
@@ -618,7 +701,7 @@
     tx.objectStore(META_STORE).put(nextMeta);
     tx.objectStore(META_STORE).put({...(cursorMeta||{}),key:CURSOR_KEY,lastSyncCursor:committedCursor,lastSuccessfulSyncAt:appliedAt,candidateKey:BASE.key,headVersion:BASE.head,snapshotManifestHash:BASE.manifest,materializedManifestHash:predicted.manifestHash,materializedCanonicalRowCount:predicted.rowCount});
     if(isSource)for(const m of outboxMutations)tx.objectStore(OUTBOX_STORE).delete(m.mutationId);
-    await txDone(tx);
+    await finished;
     if(verified.localOverrideChange)materializeLocalOverrideLocal(verified.localOverrideChange);
     if(verified.changeShape==='account-restore')for(const change of verified.restoreChanges||[]){if(String(change.table_name||'')===LOCAL_OVERRIDE_TABLE)materializeLocalOverrideLocal(change,{force:true});}
     const after=await fingerprintMirror(db);if(after.rowCount!==predicted.rowCount||after.manifestHash!==predicted.manifestHash)throw new Error('Foreground Sync post-commit mirror fingerprint mismatch.');
@@ -730,9 +813,11 @@
     if(state.busy){if(expectedActionId)state.pendingSourceRun={trigger,expectedActionId};else if(receiverOnly)state.pendingReceiverRun={trigger,receiverOnly:true};return null;}state.busy=true;setStatus('SYNCING · Canonical Foreground Sync v400 R3 is running…',null,'Source outbox is preserved unless server ACK + atomic local commit both succeed.');let db=null,role='receiver',effectiveReceiverOnly=receiverOnly,recoveredPendingOutbox=false,recoveryPlan=null;
     try{
       if(receiverOnly&&!expectedActionId&&!state.auditEnabled&&/^receiver-.*-(?:load-default|foreground-resume)$/.test(trigger)&&await unconfiguredBrowser())return null;
-      const a=await cloudContext();db=await openDb();const meta=await getMeta(db,META_KEY),cursorMeta=await getMeta(db,CURSOR_KEY),outbox=await getAllOutbox(db),cursorBefore=Math.max(Number(meta?.materializedSyncCursor??meta?.lastSyncCursor??0),Number(cursorMeta?.lastSyncCursor||0));
+      const a=await cloudContext();db=await openDb();let meta=await getMeta(db,META_KEY),cursorMeta=await getMeta(db,CURSOR_KEY);const outbox=await getAllOutbox(db),cursorBefore=Math.max(Number(meta?.materializedSyncCursor??meta?.lastSyncCursor??0),Number(cursorMeta?.lastSyncCursor||0));
       if(String(meta?.candidateKey||'')!==BASE.key||Number(meta?.headVersion||0)!==BASE.head||String(meta?.snapshotManifestHash||'')!==BASE.manifest)throw new Error('Foreground Sync requires ACTIVE Authority v3.');
       let classificationOverlayRepair=null,draftOverlayRepair=null;if(state.pageKind==='classification'&&effectiveReceiverOnly)classificationOverlayRepair=await reconcileClassificationOverlayProjection(a,db,meta,cursorMeta);if(['draft-new','drafts','draft-edit'].includes(state.pageKind)&&effectiveReceiverOnly)draftOverlayRepair=await reconcileDraftOverlayProjection(a,db,meta,cursorMeta);
+      meta=await getMeta(db,META_KEY);cursorMeta=await getMeta(db,CURSOR_KEY);
+      if(Number(meta?.lastSyncCursor)!==cursorBefore||Number(meta?.materializedSyncCursor)!==cursorBefore||Number(cursorMeta?.lastSyncCursor)!==cursorBefore)throw new Error('R4 local cursor receipt mismatch; no cursor advance.');
       if(outbox.length&&state.pendingOutboxRecoveryEnabled&&!effectiveReceiverOnly)recoveryPlan=pendingOutboxRecoveryPlan(outbox,{preferredActionId:expectedActionId});
       if(effectiveReceiverOnly&&outbox.length){
         recoveryPlan=state.pendingOutboxRecoveryEnabled?pendingOutboxRecoveryPlan(outbox,{preferredActionId:expectedActionId}):{recoverable:false,reason:'recovery disabled by query'};
@@ -749,7 +834,7 @@
           return clone(state.report);
         }
       }
-      let serverResult=null,changes=[],actionId='',sourceRows=[],expectedOutboxAfter=0;
+      let serverResult=null,changes=[],actionId='',sourceRows=[],expectedOutboxAfter=0,precedingRows=0;
       if(outbox.length){
         role='source';
         if(recoveryPlan?.recoverable){sourceRows=recoveryPlan.selectedRows.slice();expectedOutboxAfter=outbox.length-sourceRows.length;}
@@ -765,19 +850,37 @@
           }
         }
         if(role==='source'){
+          const pre=await r4DrainBeforeSource(a,db,meta,cursorMeta,outbox,actionId);
+          meta=pre.meta;cursorMeta=pre.cursorMeta;precedingRows+=pre.count;
           const raw=await a.rest(`rpc/${APPLY_RPC}`,{method:'POST',body:{p_device_key:String(meta.deviceKey||''),p_mutations:clone(sourceRows)}});serverResult=Array.isArray(raw.data)?raw.data[0]:raw.data;
           if(!serverResult||typeof serverResult!=='object')throw new Error('Foreground Sync apply RPC returned no JSON result.');
           if(serverResult.status==='conflict')throw new Error(`Server preserved conflict ${serverResult.conflictId||'unknown'}; outbox retained for manual resolution.`);
           if(serverResult.status!=='applied'||serverResult.applied!==true)throw new Error(`Foreground Sync apply did not return applied status (${serverResult.status||'unknown'}).`);
           changes=await fetchChangesForAction(a,actionId);
+          const post=await r4DrainBeforeSource(a,db,meta,cursorMeta,outbox,actionId,{mustFind:true});
+          meta=post.meta;cursorMeta=post.cursorMeta;precedingRows+=post.count;
+          if(stableStringify(changes)!==stableStringify(post.first))throw new Error('R4 source action differs from complete ordered prefix.');
         }
       }else{
         role='receiver';const pending=await fetchChangesAfter(a,cursorBefore);
         if(pending.length===0){const classificationRepaired=Number(classificationOverlayRepair?.classificationWrites||0),draftRepaired=Number(draftOverlayRepair?.draftWrites||0),repaired=classificationRepaired+draftRepaired,repairLabel=draftRepaired?`Draft local projection repaired from Canonical Cloud (${draftRepaired} Draft${draftRepaired===1?'':'s'}).`:classificationRepaired?`Classification local projection repaired from Canonical overlay (${classificationRepaired} row(s)).`:'No remote change was available. Nothing was written.';state.report={format:REPORT_FORMAT,version:REPORT_VERSION,appVersion:APP_VERSION,generatedAt:new Date().toISOString(),mode:REPORT_MODE,summary:{role:repaired?'receiver-projection-repair':'receiver-noop',trigger,cursorBefore,cursorAfter:cursorBefore,outboxBefore:0,outboxAfter:0,changeRows:0,classificationProjectionWrites:classificationRepaired,draftProjectionWrites:draftRepaired,blockingIssues:0,pass:true},issues:{blocking:[],warnings:[repaired?`${repairLabel} Cursor was not advanced.`:repairLabel]},invariants:{manualCloudShadowFallbackPreserved:true,noServiceWorkerSync:true}};setStatus(repaired?'PASS · Canonical local projection repaired.':'READY · No new Canonical changes to pull.',true,`cursor ${cursorBefore} · outbox 0${classificationRepaired?` · ${classificationRepaired} Classification row(s) repaired`:''}${draftRepaired?` · ${draftRepaired} Draft(s) repaired`:''}`);await reportOfficialProjection(a,db,cursorBefore);return clone(state.report);}
-        changes=firstActionOnly(pending);actionId=String(changes[0]?.action_id||'');
+        changes=await r4CompletePrefix(a,pending,cursorBefore);actionId=String(changes[0]?.action_id||'');
       }
-      const verified=await verifyChanges(changes);if(actionId!==verified.actionId)throw new Error('Foreground Sync action identity mismatch.');if(verified.seqMin<=cursorBefore&&role!=='receiver-reconcile')throw new Error(`Foreground Sync change sequence overlaps committed cursor ${cursorBefore}.`);
-      const outboxBefore=outbox.length,local=await applyLocal(db,changes,meta,cursorMeta,role==='source'||role==='receiver-reconcile',sourceRows,{cursorFloor:role==='receiver-reconcile'?cursorBefore:0,preserveCursor:role==='receiver-reconcile'}),committedCursor=Number(local.cursorAfter||verified.seqMax||0);
+      const verified=await verifyChanges(changes);if(actionId!==verified.actionId)throw new Error('Foreground Sync action identity mismatch.');
+      let actualCursor=Number(meta.materializedSyncCursor??meta.lastSyncCursor??0),preserveReconcile=false;
+      if(role==='receiver-reconcile'){
+        if(verified.seqMax<=actualCursor){
+          for(const row of changes){const current=await getRow(db,String(row.table_name),String(row.row_key));if(current?.payloadHash!==row.payload_hash||Boolean(current?.tombstone)!==Boolean(row.tombstone))throw new Error('R4 historic bootstrap differs from current Mirror; preserve outbox.');}
+          preserveReconcile=true;
+        }else{
+          const pre=await r4DrainBeforeSource(a,db,meta,cursorMeta,outbox,actionId,{mustFind:true});
+          meta=pre.meta;cursorMeta=pre.cursorMeta;precedingRows+=pre.count;actualCursor=Number(meta.materializedSyncCursor??meta.lastSyncCursor??0);
+          if(stableStringify(changes)!==stableStringify(pre.first))throw new Error('R4 reconciled action differs from ordered prefix.');
+        }
+      }
+      if(verified.seqMin<=actualCursor&&!preserveReconcile)throw new Error(`Foreground Sync change sequence overlaps committed cursor ${actualCursor}.`);
+      await r4VerifyLedger(a,changes);
+      const outboxBefore=outbox.length,local=await applyLocal(db,changes,meta,cursorMeta,role==='source'||role==='receiver-reconcile',sourceRows,{cursorFloor:actualCursor,preserveCursor:preserveReconcile,pinnedOutbox:outbox}),committedCursor=Number(local.cursorAfter||verified.seqMax||0);
       let restoreClassificationRepair=null,restoreDraftRepair=null;
       if(verified.changeShape==='account-restore'){
         const repair=await repairAccountRestoreProjections(a,db,meta,cursorMeta,local);
@@ -791,7 +894,7 @@
       const shapeEvidence=verified.changeShape==='account-restore'?`${verified.changeShape} · ${changes.length} restoring row${changes.length===1?'':'s'}`:verified.changeShape==='official-card-bootstrap'?`${verified.changeShape} · WID${verified.wordId}`:verified.changeShape==='draft-card-create'?`${verified.changeShape} · ${verified.localDraftId}`:verified.changeShape==='draft-card-delete'?`${verified.changeShape} · ${verified.localDraftId}`:verified.changeShape==='draft-card-promote'?`${verified.changeShape} · ${verified.localDraftId} → WID${verified.wordId}`:verified.changeShape==='draft-card-edit'?`${verified.changeShape} · ${verified.draftCardId}`:verified.changeShape==='local-edit'?`${verified.changeShape}/${verified.localEditShape} · WID${verified.localEditWordId}`:verified.changeShape==='metadata-alternative-link'?`${verified.changeShape}/${verified.metadataAlternativeParentShape}+${verified.metadataAlternativeChildShape}+${verified.linkShapes.join('+')} · ${verified.metadataRowKey} / ${verified.alternativeRowKey} / ${verified.linkRowKeys.join(' / ')}`:verified.changeShape==='metadata-situation'?`${verified.changeShape}/${verified.metadataSituationParentShape}+${verified.metadataSituationChildShape} · ${verified.metadataRowKey} / ${verified.situationRowKey}`:verified.changeShape==='metadata-alternative'?`${verified.changeShape}/${verified.metadataAlternativeParentShape}+${verified.metadataAlternativeChildShape} · ${verified.metadataRowKey} / ${verified.alternativeRowKey}`:verified.changeShape==='metadata-only'?`${verified.changeShape}/${verified.metadataOnlyShape} · ${verified.metadataRowKey}`:verified.changeShape==='situation-only'?`${verified.changeShape}/${verified.situationOnlyShape} · ${verified.situationRowKey}`:verified.changeShape==='alternative-only'?`${verified.changeShape}/${verified.alternativeOnlyShape} · ${verified.alternativeRowKey}`:verified.changeShape==='classification-only'?`${verified.changeShape}/${verified.classificationOnlyShape} · ${verified.classificationRowKey}`:verified.changeShape==='session-only'?`${verified.changeShape}/${verified.sessionOnlyShape} · ${verified.sessionId}`:`${verified.changeShape}${verified.eventOnlyShape?`/${verified.eventOnlyShape}`:''} · WID${verified.wordId||'?'} · ${verified.eventType}`;
       const checks=[['Supported action shape verified',shapeOk,shapeEvidence],['Canonical card row converged locally',cardOk,verified.cardChange?String(cardRow?.rowKey||'missing'):'n/a'],['Canonical card_content row converged locally',contentOk,verified.contentChange?String(contentRow?.rowKey||'missing'):'n/a'],['Canonical state converged to target',stateOk,localStateLabel],['Canonical event converged locally',eventOk,verified.eventChange?String(eventRow?.rowKey||'missing'):'n/a'],['Canonical session converged locally',sessionOk,verified.sessionChange?String(sessionRow?.rowKey||'missing'):'n/a'],['Canonical Learning Metadata converged locally',metadataOk,verified.metadataChange?String(metadataRow?.rowKey||'missing'):'n/a'],['Canonical Learning Metadata Situation converged locally',situationOk,verified.situationChange?String(situationRow?.rowKey||'missing'):'n/a'],['Canonical Learning Metadata Alternative converged locally',alternativeOk,verified.alternativeChange?String(alternativeRow?.rowKey||'missing'):'n/a'],['Canonical Classification converged locally',classificationOk,verified.classificationChange?String(classificationRow?.rowKey||'missing'):'n/a'],['Account Local Edit projection converged locally',localOverrideOk,verified.localOverrideChange?`WID${verified.localEditWordId||'?'} · ${verified.localEditShape||'local-edit'}`:'n/a'],['Account Restore Local Edit projection converged locally',restoreOverrideOk,verified.changeShape==='account-restore'?`${(verified.restoreChanges||[]).filter(x=>String(x.table_name||'')===LOCAL_OVERRIDE_TABLE).length} Local Edit restore row(s)`:'n/a'],['Canonical Alternative/Situation link rows converged locally',linksOk,verified.linkChanges?.length?verified.linkRowKeys.join(' / '):'n/a'],['Materialized mirror fingerprint committed',local.after.manifestHash===local.predicted.manifestHash,`${local.after.rowCount} rows · ${local.after.manifestHash}`],['Processed action rows clear only after acknowledged local commit',outboxOk,`${outboxBefore} → ${outboxAfter} · expected ${expectedOutboxAfter}`],['Mutation ledger + action acknowledgement are complete',mutationOk&&ackOk,`${mutations.length}/${verified.expectedMutations} mutations · ack ${ack?.status||'missing'}`],['Device cursor acknowledgement reached local commit',cursorAckOk,String(cursorAck?.lastAckChangeSeq??'missing')],['Exact action retry is a no-op',retryOk,`${sameActionRetry.length} same-action row(s)`],['Authority v3 head remains unchanged',headOk,`${head.candidate_key} · head ${head.head_version}`]].map(([name,pass,evidence])=>({name,pass:Boolean(pass),evidence:String(evidence)}));
       const blocking=checks.filter(x=>!x.pass).map(x=>x.name),pass=blocking.length===0;
-      state.report={format:REPORT_FORMAT,version:REPORT_VERSION,appVersion:APP_VERSION,generatedAt:new Date().toISOString(),mode:REPORT_MODE,device:{deviceKey:meta?.deviceKey||null,platform:/iPhone|iPad|iPod/i.test(navigator.userAgent)?'iPhone Safari/WebKit':'Windows Browser'},authority:{candidateKey:BASE.key,headVersion:BASE.head,snapshotManifestHash:BASE.manifest},summary:{role,trigger,recoveredPendingOutbox,recoveryShape:recoveryPlan?.shape||null,recoveryActionCount:recoveryPlan?.actionCount||0,recoveryActionId:recoveryPlan?.actionId||'',changeShape:verified.changeShape,eventOnlyShape:verified.eventOnlyShape||null,sessionOnlyShape:verified.sessionOnlyShape||null,metadataOnlyShape:verified.metadataOnlyShape||null,situationOnlyShape:verified.situationOnlyShape||null,alternativeOnlyShape:verified.alternativeOnlyShape||null,classificationOnlyShape:verified.classificationOnlyShape||null,classificationRowKey:verified.classificationRowKey||'',localEditShape:verified.localEditShape||null,localEditWordId:verified.localEditWordId||'',localEditCardId:verified.localEditCardId||'',metadataRowKey:verified.metadataRowKey||'',situationRowKey:verified.situationRowKey||'',alternativeRowKey:verified.alternativeRowKey||'',linkRowKeys:verified.linkRowKeys||[],wordId:verified.wordId,localDraftId:verified.localDraftId||'',draftCardId:verified.draftCardId||'',sessionId:verified.sessionId||null,eventType:verified.eventType,serverApplied:role==='source'?Boolean(serverResult?.applied):false,staleOfficialBootstrapReconciled:role==='receiver-reconcile',changeRows:changes.length,cursorBefore,cursorAfter:committedCursor,outboxBefore,outboxAfter,stateLevel:localStateLabel,materializedRowsBefore:local.predicted.before.rowCount,materializedRowsAfter:local.after.rowCount,mutationRows:mutations.length,acknowledged:ackOk,cursorAcknowledged:cursorAckOk,retrySameActionRows:sameActionRetry.length,pendingRemoteChangeRows:retry.length-sameActionRetry.length,blockingIssues:blocking.length,pass},serverResult:clone(serverResult),changes:clone(changes),before:{cursor:cursorBefore,outboxRows:outboxBefore,materializedRows:local.predicted.before.rowCount,materializedManifestHash:local.predicted.before.manifestHash},after:{cursor:committedCursor,outboxRows:outboxAfter,materializedRows:local.after.rowCount,materializedManifestHash:local.after.manifestHash},checks,issues:{blocking,warnings:['Foreground sync accepts confirmed Canonical Account Restore receiver actions, official Master card/content bootstrap pairs, account-owned Draft create/delete/promote card/content pairs and guarded Draft card_content edits, account-owned Local Edit overlay upsert/revert actions, plus the proven state/event actions, event-only Review/Standard/AI actions, completed Standard/AI Practice sessions, and proven Learning Metadata parent/Situation/Alternative single-row upserts, the production-default parent+Situation existing-Situation compound write, and the query-gated parent+Alternative existing-Alternative real-edit canary; unsupported outbox shapes remain manual Cloud Shadow fallback.','Normal Home, Review, Study-card, Progress, Study Hub, Deck Browser, Learning Metadata, Classification, Draft authoring, and Local Edit pages perform foreground checks on page load and debounced foreground resume; safe supported pending production outbox action groups are retried one action at a time before receiver pull; ?wlpAutoSyncReceiver=0 disables these checks, while ?wlpPendingOutboxRecovery=0 disables only automatic pending-outbox recovery.','No Service Worker/background sync is enabled. This is foreground page sync only.']},invariants:{manualCloudShadowFallbackPreserved:true,sourceOutboxRetainedOnFailure:true,noServiceWorkerSync:true,noConflictAutoOverwrite:true,authorityHeadUnchanged:headOk}};
+      state.report={format:REPORT_FORMAT,version:REPORT_VERSION,appVersion:APP_VERSION,generatedAt:new Date().toISOString(),mode:REPORT_MODE,device:{deviceKey:meta?.deviceKey||null,platform:/iPhone|iPad|iPod/i.test(navigator.userAgent)?'iPhone Safari/WebKit':'Windows Browser'},authority:{candidateKey:BASE.key,headVersion:BASE.head,snapshotManifestHash:BASE.manifest},summary:{role,trigger,recoveredPendingOutbox,recoveryShape:recoveryPlan?.shape||null,recoveryActionCount:recoveryPlan?.actionCount||0,recoveryActionId:recoveryPlan?.actionId||'',changeShape:verified.changeShape,eventOnlyShape:verified.eventOnlyShape||null,sessionOnlyShape:verified.sessionOnlyShape||null,metadataOnlyShape:verified.metadataOnlyShape||null,situationOnlyShape:verified.situationOnlyShape||null,alternativeOnlyShape:verified.alternativeOnlyShape||null,classificationOnlyShape:verified.classificationOnlyShape||null,classificationRowKey:verified.classificationRowKey||'',localEditShape:verified.localEditShape||null,localEditWordId:verified.localEditWordId||'',localEditCardId:verified.localEditCardId||'',metadataRowKey:verified.metadataRowKey||'',situationRowKey:verified.situationRowKey||'',alternativeRowKey:verified.alternativeRowKey||'',linkRowKeys:verified.linkRowKeys||[],wordId:verified.wordId,localDraftId:verified.localDraftId||'',draftCardId:verified.draftCardId||'',sessionId:verified.sessionId||null,eventType:verified.eventType,serverApplied:role==='source'?Boolean(serverResult?.applied):false,staleOfficialBootstrapReconciled:role==='receiver-reconcile',changeRows:changes.length,precedingRemoteRows:precedingRows,cursorBefore,cursorAfter:committedCursor,outboxBefore,outboxAfter,stateLevel:localStateLabel,materializedRowsBefore:local.predicted.before.rowCount,materializedRowsAfter:local.after.rowCount,mutationRows:mutations.length,acknowledged:ackOk,cursorAcknowledged:cursorAckOk,retrySameActionRows:sameActionRetry.length,pendingRemoteChangeRows:retry.length-sameActionRetry.length,blockingIssues:blocking.length,pass},serverResult:clone(serverResult),changes:clone(changes),before:{cursor:cursorBefore,outboxRows:outboxBefore,materializedRows:local.predicted.before.rowCount,materializedManifestHash:local.predicted.before.manifestHash},after:{cursor:committedCursor,outboxRows:outboxAfter,materializedRows:local.after.rowCount,materializedManifestHash:local.after.manifestHash},checks,issues:{blocking,warnings:['Foreground sync accepts confirmed Canonical Account Restore receiver actions, official Master card/content bootstrap pairs, account-owned Draft create/delete/promote card/content pairs and guarded Draft card_content edits, account-owned Local Edit overlay upsert/revert actions, plus the proven state/event actions, event-only Review/Standard/AI actions, completed Standard/AI Practice sessions, and proven Learning Metadata parent/Situation/Alternative single-row upserts, the production-default parent+Situation existing-Situation compound write, and the query-gated parent+Alternative existing-Alternative real-edit canary; unsupported outbox shapes remain manual Cloud Shadow fallback.','Normal Home, Review, Study-card, Progress, Study Hub, Deck Browser, Learning Metadata, Classification, Draft authoring, and Local Edit pages perform foreground checks on page load and debounced foreground resume; safe supported pending production outbox action groups are retried one action at a time before receiver pull; ?wlpAutoSyncReceiver=0 disables these checks, while ?wlpPendingOutboxRecovery=0 disables only automatic pending-outbox recovery.','No Service Worker/background sync is enabled. This is foreground page sync only.']},invariants:{manualCloudShadowFallbackPreserved:true,sourceOutboxRetainedOnFailure:true,noServiceWorkerSync:true,noConflictAutoOverwrite:true,authorityHeadUnchanged:headOk}};
       if(!pass)throw new Error(blocking.join('; '));
       if(role==='source'||role==='receiver-reconcile')state.sourceFailure=null;
       if(role==='source'&&state.recoveryBatch){state.recoveryBatch.completed.push({actionId,shape:verified.changeShape,eventType:verified.eventType,wordId:verified.wordId||'',localDraftId:verified.localDraftId||'',localEditWordId:verified.localEditWordId||'',cursorAfter:committedCursor,outboxAfter});}
@@ -804,7 +907,7 @@
       else if(completedBatch&&completedBatch.totalActions>1){setStatus('PASS · Pending outbox recovery batch completed.',true,`outbox ${completedBatch.initialOutbox} → 0 · ${completedBatch.completed.length}/${completedBatch.totalActions} action(s) recovered · last cursor ${committedCursor}.`);}
       else{setStatus(role==='source'?`PASS · ${targetLabel} ${recoveredPendingOutbox?'recovered from pending outbox':'auto-pushed'} at cursor ${committedCursor}.`:`PASS · ${targetLabel} auto-pulled at cursor ${committedCursor}.`,true,`outbox ${outboxBefore} → ${outboxAfter} · ${changes.length} change(s) · ${retry.length-sameActionRetry.length} later remote row(s) pending · manual Cloud Shadow remains available.`);}
       const pendingRemoteRows=Math.max(0,retry.length-sameActionRetry.length);
-      if((role==='receiver'||role==='receiver-reconcile')&&pendingRemoteRows>0)state.pendingReceiverRun={trigger:'receiver-backlog-continue',receiverOnly:true};
+      if(outboxAfter===0&&pendingRemoteRows>0)state.pendingReceiverRun={trigger:'receiver-backlog-continue',receiverOnly:true};
       window.dispatchEvent(new CustomEvent('wlp-canonical-auto-sync-complete',{detail:{pass:true,role,actionId,wordId:verified.wordId,localDraftId:verified.localDraftId||'',draftCardId:verified.draftCardId||'',localEditShape:verified.localEditShape||null,localEditWordId:verified.localEditWordId||'',localEditCardId:verified.localEditCardId||'',sessionId:verified.sessionId||'',eventType:verified.eventType,changeShape:verified.changeShape,actionSource:verified.actionSource,metadataRowKey:verified.metadataRowKey||'',situationRowKey:verified.situationRowKey||'',alternativeRowKey:verified.alternativeRowKey||'',linkRowKeys:verified.linkRowKeys||[],cursorAfter:committedCursor,outboxAfter,pendingRemoteChangeRows:pendingRemoteRows,recoveryBatchCompleted:Boolean(completedBatch)}}));window.dispatchEvent(new CustomEvent('wlp-canonical-review-candidate-refresh'));if(pendingRemoteRows===0&&outboxAfter===0)await reportOfficialProjection(a,db,committedCursor);return clone(state.report);
     }catch(error){
       const message=error?.message||String(error);
