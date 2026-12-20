@@ -10,6 +10,7 @@
   <script src="./canonical-account-backup.js?v=p1d7a-device-format" defer></script>
   <script src="./official-projection-p1.js?v=p1d6-fresh-browser" defer></script>
   <script src="./canonical-first-browser-mirror-p1d7.js?v=p1d7-first-mirror" defer></script>
+  <script src="./wlp-legacy-note-reconcile.js?v=20261220-wid4120-r1" defer></script>
 </head>
 <body>
   <main>
@@ -32,6 +33,17 @@
       </div>
       <p class="small"><strong>First time here?</strong> 1. <a href="./cloud-shadow.html" target="_blank" rel="noopener">Sign in to WLP Cloud</a> in this browser. 2. Use section 3 below to check and install Official cards. 3. Use section 3B to check and install the account Sync Library. Existing installations are never replaced.</p>
       <p class="small warn">This is the current beta setup route. Admin is a separate edit-permission setting, not the Cloud account login. Normal Study and Review are unchanged until a future verified cutover.</p>
+    </section>
+
+    <section class="panel" id="legacy-note-reconcile" hidden>
+      <h2>Resolve an older Local Edit</h2>
+      <p>WID4120 · defer to someone. Compare the older browser copy with the verified Cloud card. Preserve the existing Local Edit and its expanded synonyms.</p>
+      <button id="legacy-note-preview" type="button">Check and preview update</button>
+      <div id="legacy-note-result" class="result" role="status" aria-live="polite">No changes made.</div>
+      <div id="legacy-note-diff" hidden></div>
+      <button id="legacy-note-apply" class="primary" type="button" disabled>Update this browser’s copy</button>
+      <p class="small">Only the reviewed, older text is updated. An exact copy of the previous Local Edit is saved in this browser first. No Cloud card, learning history, Draft or Outbox writes. Do not edit WLP in another tab while this update runs.</p>
+      <div id="legacy-note-complete" hidden><a href="./deck-browser.html?wlpProjectionTrial=1&amp;wlpMirrorSource=1">Browse local decks</a></div>
     </section>
 
     <section class="panel">
