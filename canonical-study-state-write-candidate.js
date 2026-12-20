@@ -10,7 +10,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '1.8.6.282-study-state-production-diagnostics-v1';
+  const APP_VERSION = '1.8.6.282-study-state-production-diagnostics-r5';
   const DB_NAME = 'wlp-cloud-v1', DB_VERSION = 1;
   const META_STORE = 'sync_meta', OUTBOX_STORE = 'sync_outbox', STATE_STORE = 'learning_state', CARD_STORE = 'cards';
   const META_KEY = 'authority_mirror', CURSOR_KEY = 'sync_cursor';
@@ -299,10 +299,20 @@
       const facade = await refreshFacade(), outbox = await countOutbox(db);
       state.globalPending = outbox > 0;
       if (outbox !== Number(facade.pendingOutboxRows || 0)) throw new Error(`Canonical outbox/facade count mismatch: ${outbox} vs ${Number(facade.pendingOutboxRows || 0)}.`);
-      if (!e5Enabled && outbox !== 0 && outbox !== 2) throw new Error(`Default Canonical Study cutover found unsupported pending sync_outbox size ${outbox}; expected 0 or one action pair (2).`);
+      if (!e5Enabled && outbox !== 0 && outbox !== 2) {
+        // One ordinary encounter/interaction is a valid foreground action,
+        // not a broken Study pair. Keep controls in their existing pending
+        // state until the verified foreground ACK clears the action.
+        const tx = db.transaction(OUTBOX_STORE, 'readonly');
+        const done = transactionDone(tx);
+        const rows = await requestPromise(tx.objectStore(OUTBOX_STORE).getAll());
+        await done;
+        if (rows.length !== outbox || !window.WLPCanonicalForegroundSync?.canWaitForStudyAppend?.(rows))
+          throw new Error(`Default Canonical Study cutover found unsupported pending sync_outbox size ${outbox}; expected 0, one verified Study append, or one action pair (2).`);
+      }
       if (e5Enabled) { await verifyE5Account(); await reloadE5Intents(); e5QueueNotice(); }
       state.ready = true; state.prepareError = '';
-      setStatus(outbox ? 'READY · One Canonical Study action is pending Cloud sync.' : 'READY · Normal Study writes now use Canonical outbox.', true, `All official cards · cursor ${cursor} · outbox ${outbox}. Rollback: ?wlpLegacyStudyAttentionWrite=1`);
+      setStatus(outbox ? 'READY · Waiting for pending Canonical action to sync.' : 'READY · Normal Study writes now use Canonical outbox.', true, `All official cards · cursor ${cursor} · outbox ${outbox}. Rollback: ?wlpLegacyStudyAttentionWrite=1`);
       if (e5Enabled && state.e5Intents.length) setTimeout(()=>{void drainE5Intents();},300);
       if (state.autoSyncRefreshPending) {
         const pendingDetail = clone(state.autoSyncRefreshDetail || { pass:true, role:'receiver' });

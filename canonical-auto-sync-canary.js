@@ -20,7 +20,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION='1.8.6.400-account-restore-receiver-r4';
+  const APP_VERSION='1.8.6.400-account-restore-receiver-r5';
   const REPORT_FORMAT='WLP_CANONICAL_FOREGROUND_SYNC',REPORT_VERSION=1,REPORT_MODE='foreground-sync-draft-promote';
   const RECEIVER_FLAG='wlpAutoSyncReceiverCanary';
   const RECEIVER_DISABLE_FLAG='wlpAutoSyncReceiver';
@@ -72,7 +72,7 @@
     const box=document.createElement('details');
     box.id='wlp-auto-sync-canary-box';box.open=state.auditEnabled;
     box.style.cssText='box-sizing:border-box;position:static;max-width:100%;min-width:0;margin:0 0 12px;padding:8px 12px;background:#f5f8f3;border:1px solid rgba(31,55,39,.24);border-radius:10px;font:13px/1.4 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1c2d22;overflow-wrap:anywhere;';
-    box.innerHTML='<summary style="cursor:pointer;font-weight:600;padding:4px 0;">Cloud sync details</summary><div style="padding-top:6px" aria-live="polite"><strong style="display:block;font-size:12px">Canonical Foreground Sync · v400 R4</strong><div id="wlp-auto-sync-canary-status" style="margin-top:4px">Waiting…</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><button id="wlp-auto-sync-canary-export" type="button" disabled>Export JSON</button></div><div id="wlp-auto-sync-canary-detail" style="margin-top:7px;font-size:12px;opacity:.82"></div></div>';
+    box.innerHTML='<summary style="cursor:pointer;font-weight:600;padding:4px 0;">Cloud sync details</summary><div style="padding-top:6px" aria-live="polite"><strong style="display:block;font-size:12px">Canonical Foreground Sync · v400 R5</strong><div id="wlp-auto-sync-canary-status" style="margin-top:4px">Waiting…</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><button id="wlp-auto-sync-canary-export" type="button" disabled>Export JSON</button></div><div id="wlp-auto-sync-canary-detail" style="margin-top:7px;font-size:12px;opacity:.82"></div></div>';
     const main=document.querySelector('main');if(main){main.prepend(box);}else{document.body.prepend(box);}
     state.panel=box;state.panelSummary=box.querySelector('summary');state.status=box.querySelector('#wlp-auto-sync-canary-status');state.detail=box.querySelector('#wlp-auto-sync-canary-detail');state.exportButton=box.querySelector('#wlp-auto-sync-canary-export');
     state.exportButton.style.cssText='font:inherit;padding:6px 8px;border:1px solid #aeb9b1;border-radius:8px;background:#f7faf7;color:#1c2d22;';state.exportButton.addEventListener('click',exportReport);updateExportButton();
@@ -351,11 +351,50 @@
     if(![...tokens].some(x=>!x.includes('\u0000')))throw new Error('R4 action scope is not independently identifiable.');
     return tokens;
   };
+  // R5: independent immutable encounter/interaction events commute even on
+  // the same card. Keep the R4 ordered-feed, ledger and transaction checks.
+  // Do not relax this for state pairs, card edits, corrections or sessions.
+  function r5StudyAppendIdentity(row,remote){
+    const table=remote?row?.table_name:row?.tableName;
+    const key=String((remote?row?.row_key:row?.rowKey)||'');
+    const p=row?.payload||{};
+    if(table!=='learning_events'||(remote?row?.operation:row?.mutationKind)!=='append'||
+      !key||String(p.event_id||'')!==key||!String(p.source_event_id||'')||
+      !String(p.card_id||'')||p.session_id!=null||p.supersedes_event_id!=null||
+      row.tombstone===true||(!remote&&row?.precondition?.rowMustBeAbsent!==true))return null;
+    try{
+      const kind=verifyEventOnlyPayload(p);
+      if(!['card-study-encounter','card-study-interaction'].includes(kind))return null;
+      if(!remote&&validateSourceActionRows([row]).shape!=='event-only')return null;
+      return {key,sourceId:String(p.source_event_id),kind};
+    }catch(_){return null;}
+  }
+  function r5CanWaitForStudyAppend(rows){
+    return Array.isArray(rows)&&rows.length===1&&Boolean(r5StudyAppendIdentity(rows[0],false));
+  }
   function r4AssertDisjoint(remoteRows,outbox){
-    const pending=new Set(outbox.map(x=>String(x.actionId||''))),tokens=new Set(outbox.flatMap(x=>[...r4Scope(x,false)]));
+    const pending=new Set(outbox.map(x=>String(x.actionId||'')));
+    const remoteAppend=remoteRows.length===1?r5StudyAppendIdentity(remoteRows[0],true):null;
     for(const row of remoteRows){
       if(pending.has(String(row.action_id||'')))throw new Error('R4 predecessor is another locally pending action; preserve outbox for review.');
-      if([...r4Scope(row,true)].some(x=>tokens.has(x)))throw new Error('R4 predecessor overlaps staged changes; preserve outbox for review.');
+      const remoteScope=r4Scope(row,true);
+      for(const staged of outbox){
+        const stagedScope=r4Scope(staged,false);
+        // Identity collision must block even if card/word scope does not match.
+        // Only separate, individually validated append-only actions may use
+        // the exception, and only when both event identities are distinct.
+        const localAppend=outbox.filter(x=>String(x.actionId||'')===String(staged.actionId||'')).length===1?
+          r5StudyAppendIdentity(staged,false):null;
+        if(remoteAppend&&localAppend){
+          if(remoteAppend.key===localAppend.key||remoteAppend.sourceId===localAppend.sourceId)
+            throw new Error('R5 predecessor duplicates a pending study event identity; preserve outbox for review.');
+          continue;
+        }
+        if([...remoteScope].some(x=>stagedScope.has(x)))throw new Error(
+          'R5 predecessor overlaps staged changes; preserve outbox for review. Remote '+
+          String(row.change_seq||'?')+' '+String(row.table_name||'?')+'/'+String(row.row_key||'?')+
+          '; pending '+String(staged.tableName||'?')+'/'+String(staged.rowKey||'?')+'.');
+      }
     }
   }
   async function r4CompletePrefix(a,pending,cursor){
@@ -975,7 +1014,7 @@
       setTimeout(()=>{void runSync({trigger:'receiver-page-load-canary',receiverOnly:true});},150);
     }
   }
-  const publicApi=Object.freeze({version:8,cardPairTypes:['official-card-bootstrap','draft-card-create','draft-card-delete','draft-card-promote'],pairEventTypes:[...PAIR_EVENT_TYPES],eventOnlyTypes:[...EVENT_ONLY_TYPES,'activity:event:study-encounter','interaction:event:card-study','standard:event','standard:rating_correction','ai:event'],singleRowTypes:['draft:card_content:upsert','standard:learning_sessions:insert','card_learning_metadata:upsert','learning_situations:upsert','learning_alternatives:upsert','card_classification:upsert','card_local_overrides:upsert'],runSync,getReport:()=>clone(state.report),getLastReceipt:()=>clone(state.lastReceipt)});
+  const publicApi=Object.freeze({version:9,canWaitForStudyAppend:r5CanWaitForStudyAppend,cardPairTypes:['official-card-bootstrap','draft-card-create','draft-card-delete','draft-card-promote'],pairEventTypes:[...PAIR_EVENT_TYPES],eventOnlyTypes:[...EVENT_ONLY_TYPES,'activity:event:study-encounter','interaction:event:card-study','standard:event','standard:rating_correction','ai:event'],singleRowTypes:['draft:card_content:upsert','standard:learning_sessions:insert','card_learning_metadata:upsert','learning_situations:upsert','learning_alternatives:upsert','card_classification:upsert','card_local_overrides:upsert'],runSync,getReport:()=>clone(state.report),getLastReceipt:()=>clone(state.lastReceipt)});
   window.WLPCanonicalForegroundSync=publicApi;
   window.WLPCanonicalAutoSyncCanary=publicApi;
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();
