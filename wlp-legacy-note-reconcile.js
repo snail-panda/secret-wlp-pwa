@@ -1,4 +1,4 @@
-/* WLP — WID4120 legacy compatibility rebase. Explicit, one-card, browser-local only.
+/* WLP — WID4120 legacy compatibility rebase R2. Explicit, one-card, browser-local only.
  * No Cloud mutation, IndexedDB writes, sync trigger, or deletion of any Local Edit.
  * Unknown edits are never overwritten. The active legacy read gates remain unchanged.
  */
@@ -77,8 +77,12 @@
     assert(outbox===0,'Pending Outbox exists. Return Home and let sync finish.');
     assert(projection?.generation===active.generation&&projection.cardId===ID&&projection.wordId===Number(WID),'Official projection row identity mismatch.');
     assertEntry(projection.entry);
-    assert(card?.tableName==='cards'&&card.rowKey===ID&&card.tombstone===false&&card.payload?.card_id===ID&&card.payload.word_id===Number(WID)&&card.payload.legacy_key===`wid:${WID}`&&card.payload.status==='active'&&card.payload.origin_kind==='official','Mirror card identity mismatch.');
-    assert(content?.tableName==='card_content'&&content.rowKey===ID&&content.tombstone===false,'Mirror content identity mismatch.');assertContent(content.payload);
+    // IndexedDB store name supplies the table identity. The production bootstrap,
+    // foreground sync and repair writers persist {rowKey,payloadHash,tombstone,payload},
+    // not tableName. If an older representation includes tableName, check it too.
+    assert(card&&(card.tableName===undefined||card.tableName==='cards')&&card.rowKey===ID&&card.tombstone===false,'Mirror cards store row key/tombstone mismatch.');
+    assert(card.payload?.card_id===ID&&card.payload.word_id===Number(WID)&&card.payload.legacy_key===`wid:${WID}`&&card.payload.status==='active'&&card.payload.origin_kind==='official','Mirror card payload identity/status mismatch.');
+    assert(content&&(content.tableName===undefined||content.tableName==='card_content')&&content.rowKey===ID&&content.tombstone===false,'Mirror card_content store row key/tombstone mismatch.');assertContent(content.payload);
     assert(hex.test(card.payloadHash||'')&&hex.test(content.payloadHash||''),'Mirror row hash missing.');
     return {accountKey,deviceKey,generation:active.generation,projectionCursor:active.cursor,projectionManifest:active.libraryManifestHash,count:active.count,cursor:mirror.materializedSyncCursor,mirrorManifest:mirror.materializedManifestHash,cardHash:card.payloadHash,contentHash:content.payloadHash};
   }
