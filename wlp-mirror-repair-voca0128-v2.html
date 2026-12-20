@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en" data-wlp-p1-shadow="1"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WLP · voca_0128 verified local repair V2</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;color:#203e33;background:#eef4ee;max-width:720px;margin:24px auto;padding:0 18px}main{background:#fff;border:1px solid #cad9cd;border-radius:16px;padding:20px}h1{font-size:24px;line-height:1.2}button{font:inherit;font-weight:650;background:#24563d;color:#fff;border:0;border-radius:9px;padding:12px 16px;margin:8px 0;display:block;width:100%}button:disabled,input:disabled{opacity:.45}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f1f6f1;padding:12px;border-radius:8px;font:13px/1.5 monospace}label{display:block;margin-top:16px}input{box-sizing:border-box;font:inherit;padding:8px;max-width:100%}small{display:block;color:#496659}</style>
+<script defer src="./canonical-account-backup.js?v=voca0128-repair-v2"></script>
+</head><body><main>
+<h1>voca_0128 · Verified Local Repair V2</h1>
+<p>For the affected iPhone Safari only. Close all other WLP tabs. This pinned repair adds 105 Official records and 25 missing learning events, updates five verified card-content records, and corrects only the two local Mirror receipts. It never changes Cloud records, the Official projection, existing learning events, local edits, drafts or the Outbox.</p>
+<button id="preview">1. Preview verified repair (read only)</button>
+<pre id="status" aria-live="polite">Not run.</pre>
+<button id="report" disabled>Export result JSON</button>
+<button id="backup" disabled>2. Download private rollback backup</button>
+<label for="backupFile">3. Select the saved rollback backup from Files</label>
+<small>Verifies the exact downloaded backup before permitting repair. Keep it private.</small>
+<input type="file" id="backupFile" accept=".json,application/json" disabled>
+<label for="confirm">4. Type REPAIR LOCAL MIRROR</label>
+<input id="confirm" autocomplete="off" autocorrect="off" autocapitalize="off" disabled>
+<button id="apply" disabled>5. Apply verified local repair</button>
+<p>If blocked, export the result and stop. Do not clear website data or initialize a new library.</p>
+</main><script>
+document.addEventListener('DOMContentLoaded',()=>{
+'use strict';
+const PIN={"deviceHash":"512d63fe418a38c524aeca6d4ea88fb992db41862e72e8f74b2d7f10f1901eea","authority":{"candidateKey":"v3:79a35fbf0c693e5f6fddfbfbb778180b0f4da14ac5f9fc57456d7c7f12636fdc","headVersion":3,"snapshotManifestHash":"2ed3ad8fb1b9dfecfe9b66095f92ae644f8d0f88c5da5b752d06b26ca5897d63"},"cursor":2685};
+const TABLES=['card_classification','card_content','card_learning_metadata','cards','learner_profile','learner_route_state','learning_alternative_situations','learning_alternatives','learning_events','learning_sessions','learning_situations','learning_state','study_build_cards','study_builds','study_context_cards','study_contexts','user_preferences'];
+const STORES=[...TABLES,'sync_meta','sync_outbox'],META='authority_mirror',CURSOR='sync_cursor';
+const $=id=>document.getElementById(id),assert=(v,m)=>{if(!v)throw Error(m);};
+const stable=v=>Array.isArray(v)?v.map(stable):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().filter(k=>v[k]!==undefined).map(k=>[k,stable(v[k])])):v;
+const str=v=>JSON.stringify(stable(v)),id=(t,k)=>t+'\u0000'+k,eq=(a,b)=>str(a)===str(b);
+const sha=async s=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))),b=>b.toString(16).padStart(2,'0')).join('');
+const req=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});
+const done=t=>new Promise((ok,no)=>{t.oncomplete=ok;t.onabort=()=>no(t.error||Error('Transaction aborted'));t.onerror=()=>no(t.error||Error('Transaction failed'));});
+function open(name){return new Promise((ok,no)=>{const r=indexedDB.open(name,1);r.onupgradeneeded=()=>r.transaction.abort();r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error||Error(name+' missing'));r.onblocked=()=>no(Error(name+' blocked'));});}
+function readStores(tx){return Promise.all(STORES.map(n=>req(tx.objectStore(n).getAll()))).then(a=>Object.fromEntries(STORES.map((n,i)=>[n,a[i]])));}
+async function snapshot(db){const tx=db.transaction(STORES,'readonly'),end=done(tx);const [data]=await Promise.all([readStores(tx),end]);return data;}
+function meta(data){return [data.sync_meta.find(r=>r.key===META),data.sync_meta.find(r=>r.key===CURSOR)];}
+const clean=r=>({rowKey:String(r.rowKey),payloadHash:String(r.payloadHash),tombstone:Boolean(r.tombstone),payload:r.payload});
+function mapLocal(data){const m=new Map();for(const t of TABLES)for(const r of data[t]){assert(!m.has(id(t,r.rowKey)),'Duplicate local identity');m.set(id(t,r.rowKey),{tableName:t,...clean(r)});}return m;}
+function mapCloud(s){assert(s.recordCount===s.records.length,'Cloud record count mismatch');const m=new Map();for(const r of s.records){if(r.tableName==='card_local_overrides')continue;assert(TABLES.includes(r.tableName),'Unexpected Cloud table '+r.tableName);const k=id(r.tableName,r.rowKey);assert(!m.has(k),'Duplicate Cloud identity');m.set(k,{tableName:r.tableName,...clean(r)});}return m;}
+async function manifest(map){const a=[...map.values()].map(({tableName,rowKey,tombstone,payloadHash})=>({tableName,rowKey,tombstone,payloadHash}));a.sort((a,b)=>id(a.tableName,a.rowKey).localeCompare(id(b.tableName,b.rowKey)));return sha(str(a));}
+function authOK(a){return Object.keys(PIN.authority).every(k=>a?.[k]===PIN.authority[k]);}
+function isOfficial(c){return c&&!c.tombstone&&c.payload?.status==='active'&&c.payload?.origin_kind==='official'&&c.payload?.card_id===c.rowKey&&/^wid:\d+$/.test(String(c.payload?.legacy_key||''));}
+async function officialProjection(){const db=await open('wlp-official-shadow-p1-v1');try{const tx=db.transaction('meta','readonly'),end=done(tx);const [active]=await Promise.all([req(tx.objectStore('meta').get('active')),end]);return active?.value;}finally{db.close();}}
+function assertDevice(expected){assert(expected&&localStorage.getItem('wlp:device-id:v1')===expected,'Not the pinned affected browser/device.');}
+async function verifyDevice(){const d=localStorage.getItem('wlp:device-id:v1');assert(d&&await sha(d)===PIN.deviceHash,'Not the pinned affected browser/device.');return d;}
+
+const AUDIT={"localManifest":"914e115bb38c08c698ef7a6171691d14cc770bbee0bcad640735ac633a3cdcc9","localCount":23788,"cloudManifest":"c697d01a9019291802acf2c66b3cab7406ea0fbf010240557f6fb55390dd0610","cloudCount":23918,"cloudSourceManifest":"9e6e1dc6dc6e9006e225235af00a48907e8794b40b0364ae8f73c2379e91a070","cloudCountIncludingOverrides":23919,"reviewedDeltaDigest":"648bfeffaee2a7681d5bf5edc93b18e7b1ba1c92169c41991551ad7abab0f39f","reviewedDeltaCount":135};
+
+// The digest binds every reviewed row identity, old/new hash, sequence and
+// operation without publishing personal learning-event IDs or timestamps.
+const deltaDescriptor=(old,row,e)=>({table:row.tableName,key:row.rowKey,before:old?old.payloadHash:null,after:row.payloadHash,seq:e?.lastChangeSeq,op:e?.lastOperation});
+async function deltaDigest(rows){
+ const sorted=rows.slice().sort((a,b)=>{const x=id(a.table,a.key),y=id(b.table,b.key);return x<y?-1:x>y?1:0;});
+ return sha(str(sorted));
+}
+function checkDelta(old,row,e,cloud){
+ const k=id(row.tableName,row.rowKey);
+ assert(!row.tombstone&&e?.source==='change'&&Number.isSafeInteger(e.lastChangeSeq)&&/^([a-f0-9]{64})$/i.test(row.payloadHash),'Invalid Cloud delta evidence: '+k);
+ assert(!old||!old.tombstone,'Unexpected tombstone replacement: '+k);
+ if(row.tableName==='learning_events'){
+   assert(!old&&e.lastOperation==='append'&&((e.lastChangeSeq>=2524&&e.lastChangeSeq<=2547)||e.lastChangeSeq===2562)&&row.payload?.event_id===row.rowKey,'Existing or unreviewed event cannot be overwritten.');
+   const card=cloud.get(id('cards',row.payload.card_id));
+   assert(card&&!card.tombstone&&card.payload?.card_id===row.payload.card_id&&card.payload?.legacy_key==='wid:'+row.payload.legacy_word_id,'Learning event card identity mismatch: '+k);
+ }else{
+   assert(['cards','card_content','card_classification'].includes(row.tableName)&&e.lastOperation==='restore'&&e.lastChangeSeq>=2575&&e.lastChangeSeq<=2684&&row.payload?.card_id===row.rowKey,'Unsupported Official delta: '+k);
+   assert(!old||row.tableName==='card_content','Unexpected Official overwrite: '+k);
+   const card=cloud.get(id('cards',row.rowKey));
+   assert(isOfficial(card),'Official card identity mismatch: '+k);
+ }
+}
+async function verifyBoundary(s){
+ const b=await window.WLPCanonicalLibraryShadowReader.boundary();
+ assert(b.accountKey===s.accountKey&&authOK(b.authority)&&b.cursor===PIN.cursor,'Cloud boundary changed; stop.');
+ await verifyDevice();assertDevice(s.deviceKey);
+ const p=await officialProjection();assert(p?.accountKey===s.accountKey&&Number(p.cursor)===PIN.cursor&&Number(p.count)===7245,'Official projection account/count/cursor mismatch.');
+}
+async function plan(data,s){
+ await verifyDevice();assertDevice(s.deviceKey);
+ assert(s.userId&&/^[a-f0-9]{64}$/i.test(s.accountKey)&&authOK(s.authority)&&s.cursor===PIN.cursor,'Unexpected device, account, Authority or cursor.');
+ assert(s.recordCount===AUDIT.cloudCountIncludingOverrides&&s.manifestHash===AUDIT.cloudSourceManifest,'Cloud snapshot differs from verified audit.');
+ const [m,c]=meta(data);
+ assert(m&&c&&m.deviceKey===s.deviceKey&&m.userId===s.userId,'Local Mirror identity mismatch.');
+ assert(authOK(m)&&authOK(c)&&m.lastSyncCursor===PIN.cursor&&m.materializedSyncCursor===PIN.cursor&&c.lastSyncCursor===PIN.cursor,'Local Mirror Authority/cursor mismatch.');
+ assert(data.sync_outbox.length===0,'Pending Outbox is not empty.');
+ const local=mapLocal(data),cloud=mapCloud(s),before=await manifest(local),after=await manifest(cloud);
+ assert(after===AUDIT.cloudManifest&&cloud.size===AUDIT.cloudCount,'Cloud Mirror manifest differs from verified audit.');
+ assert(before===m.materializedManifestHash&&before===c.materializedManifestHash&&local.size===m.materializedCanonicalRowCount&&local.size===c.materializedCanonicalRowCount,'Local Mirror receipt mismatch.');
+ const evidence=new Map(s.records.map(r=>[id(r.tableName,r.rowKey),r]));
+ const changes=[],descriptors=[];
+ for(const [k] of local)assert(cloud.has(k),'Unexpected local-only row.');
+ for(const [k,row] of cloud){
+   const prev=local.get(k);if(eq(prev,row))continue;
+   const e=evidence.get(k);
+   checkDelta(prev,row,e,cloud);
+   assert(await sha(str(row.payload))===row.payloadHash,'Target payload hash mismatch.');
+   if(prev)assert(await sha(str(prev.payload))===prev.payloadHash,'Prior payload hash mismatch.');
+   descriptors.push(deltaDescriptor(prev,row,e));
+   const original=prev?data[row.tableName].find(r=>String(r.rowKey)===row.rowKey):null;
+   assert(!prev||original&&eq(clean(original),clean(prev)),'Exact local rollback row unavailable.');
+   changes.push({table:row.tableName,key:row.rowKey,kind:prev?'changed':'added',before:original,after:{...(original||{}),...clean(row)}});
+ }
+ const officialCount=[...cloud.values()].filter(r=>r.tableName==='cards'&&isOfficial(r)).length;
+ const localOfficialCount=[...local.values()].filter(r=>r.tableName==='cards'&&isOfficial(r)).length;
+ const eventsLocal=data.learning_events.length,eventsCloud=[...cloud.values()].filter(r=>r.tableName==='learning_events').length;
+ assert(officialCount===7245&&eventsCloud===1488,'Unexpected target count.');
+ if(changes.length===0){
+   assert(before===after&&local.size===cloud.size&&localOfficialCount===7245&&eventsLocal===1488,'Converged Mirror evidence differs.');
+ }else{
+   assert(before===AUDIT.localManifest&&local.size===AUDIT.localCount&&localOfficialCount===7210&&eventsLocal===1463,'Local incident changed since verified audit.');
+   assert(descriptors.length===AUDIT.reviewedDeltaCount&&await deltaDigest(descriptors)===AUDIT.reviewedDeltaDigest,'Per-row audited delta digest mismatch; stop.');
+   assert(changes.length===135&&changes.filter(r=>r.kind==='added').length===130&&changes.filter(r=>r.kind==='changed').length===5&&changes.filter(r=>r.table==='learning_events'&&r.kind==='added').length===25,'Reviewed 135-row change set differs.');
+ }
+ return {data,s,changes,before,after,beforeCount:local.size,afterCount:cloud.size,officialCount,eventsLocal,eventsCloud};
+}
+function sameStore(a,b,name){
+ if(name==='sync_meta'||name==='sync_outbox')return eq(a,b);
+ if(a.length!==b.length)return false;
+ const map=new Map(b.map(r=>[r.rowKey,r]));
+ return a.every(r=>eq(r,map.get(r.rowKey)));
+}
+// All validation reads and writes run in the same transaction. Queue writes
+// synchronously from the final IndexedDB success callback, not after an async hash.
+function atomicWrite(db,p){
+ return new Promise((resolve,reject)=>{
+   let tx;try{tx=db.transaction(STORES,'readwrite');}catch(e){reject(e);return;}
+   let pending=STORES.length,failure=null,aborted=false;
+   function abort(e){if(aborted)return;aborted=true;failure=e;try{tx.abort();}catch(_){}}
+   tx.oncomplete=()=>resolve();tx.onabort=()=>reject(failure||tx.error||Error('Local transaction aborted.'));tx.onerror=()=>{}; // request errors abort by default
+   try{
+     for(const n of STORES){
+       const rq=tx.objectStore(n).getAll();
+       rq.onerror=()=>abort(rq.error||Error('Local recheck failed.'));
+       rq.onsuccess=()=>{
+         if(aborted)return;
+         try{
+           assert(sameStore(rq.result,p.data[n],n),'Local Mirror/Outbox changed since preview: '+n);
+           if(--pending!==0)return;
+           assertDevice(p.s.deviceKey);
+           for(const ch of p.changes){
+             assert(ch.kind==='added'||ch.table==='card_content','Unsafe overwrite blocked.');
+             const store=tx.objectStore(ch.table);
+             const write=ch.kind==='added'?store.add(ch.after):store.put(ch.after);
+             write.onerror=()=>abort(write.error||Error('Pinned row write failed.'));
+           }
+           const [m,c]=meta(p.data),stamp=new Date().toISOString(),store=tx.objectStore('sync_meta');
+           for(const r of [
+             {...m,materializedManifestHash:p.after,materializedCanonicalRowCount:p.afterCount,materializedAt:stamp,revisionSource:'voca0128-verified-local-mirror-repair-v2'},
+             {...c,materializedManifestHash:p.after,materializedCanonicalRowCount:p.afterCount}
+           ]){const write=store.put(r);write.onerror=()=>abort(write.error||Error('Receipt write failed.'));}
+         }catch(e){abort(e);}
+       };
+     }
+   }catch(e){abort(e);}
+ });
+}
+function summary(p,status){
+ return {status,cursor:PIN.cursor,localRowsBefore:p.beforeCount,cloudRows:p.afterCount,added:p.changes.filter(x=>x.kind==='added').length,changed:p.changes.filter(x=>x.kind==='changed').length,removed:0,
+ officialCards:p.officialCount,newOfficialRecords:p.changes.filter(x=>x.table!=='learning_events'&&x.kind==='added').length,
+ learningEventsAdded:p.changes.filter(x=>x.table==='learning_events'&&x.kind==='added').length,learningEventsBefore:p.eventsLocal,learningEventsTarget:p.eventsCloud,
+ existingLearningEventOverwrites:0,draftWrites:0,localEditWrites:0,cloudWrites:0,pendingOutbox:0,localManifestBefore:p.before,targetManifest:p.after};
+}
+let candidate=null,report=null,busy=false,backupText=null,backupVerified=false;
+function ui(){
+ $('preview').disabled=busy;$('report').disabled=busy||!report;$('backup').disabled=busy||!candidate?.changes.length;
+ $('backupFile').disabled=busy||!backupText;$('confirm').disabled=busy||!backupVerified;
+ $('apply').disabled=busy||!backupVerified||!candidate?.changes.length||$('confirm').value!=='REPAIR LOCAL MIRROR';
+}
+function status(x){$('status').textContent=JSON.stringify(x,null,2);}
+function downloadText(txt,name){const u=URL.createObjectURL(new Blob([txt],{type:'application/json'}));const a=document.createElement('a');a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),30000);}
+function reset(){candidate=null;backupText=null;backupVerified=false;$('confirm').value='';$('backupFile').value='';}
+async function preview(){
+ busy=true;reset();report=null;ui();let db;
+ try{
+   status({status:'CHECKING — authenticated Cloud snapshot; please wait'});
+   await verifyDevice();const reader=window.WLPCanonicalLibraryShadowReader;assert(reader?.readMirrorBootstrap&&reader?.boundary,'Verified reader unavailable.');
+   db=await open('wlp-cloud-v1');const data=await snapshot(db),s=await reader.readMirrorBootstrap();
+   await verifyBoundary(s);
+   const p=await plan(data,s);await verifyBoundary(s);
+   const now=await snapshot(db);assert(STORES.every(n=>sameStore(now[n],data[n],n)),'Local data changed during preview.');
+   candidate=p;report=summary(p,p.changes.length?'PREVIEW_PASS_NO_WRITES':'ALREADY_CONVERGED_NO_WRITES');status(report);
+ }catch(e){reset();report={status:'BLOCKED_NO_WRITES',reason:String(e.message||e)};status(report);}
+ finally{db?.close();busy=false;ui();}
+}
+async function apply(){
+ if(!candidate||!backupVerified||busy||$('confirm').value!=='REPAIR LOCAL MIRROR')return;
+ busy=true;ui();let db,committed=false;
+ try{
+   const p=candidate;status({status:'RECHECKING — verifying Cloud and local boundaries'});
+   await verifyBoundary(p.s);db=await open('wlp-cloud-v1');
+   await atomicWrite(db,p);committed=true;
+   status({status:'VERIFYING — local repair committed; do not close'});
+   const readback=await snapshot(db),remaining=await plan(readback,p.s);
+   assert(!remaining.changes.length&&remaining.before===p.after&&remaining.beforeCount===AUDIT.cloudCount,'Post-commit Mirror check failed.');
+   await verifyBoundary(p.s);
+   report={...summary(p,'REPAIR_PASS'),verifiedLocalRows:remaining.beforeCount,verifiedManifest:remaining.before,verifiedLearningEvents:remaining.eventsLocal,verifiedOutbox:0,rollbackBackupVerified:true};status(report);
+ }catch(e){report={status:committed?'COMMITTED_RECHECK_REQUIRED':'BLOCKED_NO_WRITES',reason:String(e.message||e)};status(report);}
+ finally{db?.close();reset();busy=false;ui();}
+}
+$('preview').addEventListener('click',preview);
+$('backup').addEventListener('click',()=>{
+ if(!candidate||busy)return;
+ const p=candidate;backupVerified=false;$('backupFile').value='';$('confirm').value='';
+ // Only changed rows' prior values (null means absent) and the exact receipts
+ // are needed for rollback; no learning event payloads are included.
+ if(!backupText)backupText=JSON.stringify({format:'WLP_TARGETED_MIRROR_BACKUP_VOCA0128_V2',createdAt:new Date().toISOString(),cursor:PIN.cursor,localManifest:p.before,targetManifest:p.after,meta:p.data.sync_meta,rows:p.changes.map(x=>({table:x.table,key:x.key,before:x.before,expectedAfterHash:x.after.payloadHash}))},null,2);
+ downloadText(backupText,'wlp-voca0128-local-repair-v2-backup-PRIVATE.json');
+ status({...report,backup:'Downloaded; select that file to verify it.'});ui();
+});
+$('backupFile').addEventListener('change',async()=>{
+ if(!candidate||!backupText||busy)return;
+ busy=true;backupVerified=false;$('confirm').value='';ui();
+ try{
+   const f=$('backupFile').files[0];assert(f&&f.size<5000000,'Select the exact saved backup file.');
+   const t=await f.text();assert(t===backupText,'Selected file differs from this preview backup.');
+   backupVerified=true;status({...report,backup:'VERIFIED — keep this file private. You may now type the confirmation.'});
+ }catch(e){status({...report,backup:'NOT VERIFIED — '+String(e.message||e)});}
+ finally{busy=false;ui();}
+});
+$('confirm').addEventListener('input',ui);$('apply').addEventListener('click',apply);
+$('report').addEventListener('click',()=>{if(report&&!busy)downloadText(JSON.stringify(report,null,2),'wlp-voca0128-mirror-repair-v2-result.json');});ui();
+});
+</script></body></html>
