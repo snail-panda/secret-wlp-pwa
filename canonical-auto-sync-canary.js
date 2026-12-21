@@ -20,7 +20,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION='1.8.6.400-account-restore-receiver-r5';
+  const APP_VERSION='1.8.6.400-account-restore-receiver-r6-local-edit-intents';
   const REPORT_FORMAT='WLP_CANONICAL_FOREGROUND_SYNC',REPORT_VERSION=1,REPORT_MODE='foreground-sync-draft-promote';
   const RECEIVER_FLAG='wlpAutoSyncReceiverCanary';
   const RECEIVER_DISABLE_FLAG='wlpAutoSyncReceiver';
@@ -72,7 +72,7 @@
     const box=document.createElement('details');
     box.id='wlp-auto-sync-canary-box';box.open=state.auditEnabled;
     box.style.cssText='box-sizing:border-box;position:static;max-width:100%;min-width:0;margin:0 0 12px;padding:8px 12px;background:#f5f8f3;border:1px solid rgba(31,55,39,.24);border-radius:10px;font:13px/1.4 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1c2d22;overflow-wrap:anywhere;';
-    box.innerHTML='<summary style="cursor:pointer;font-weight:600;padding:4px 0;">Cloud sync details</summary><div style="padding-top:6px" aria-live="polite"><strong style="display:block;font-size:12px">Canonical Foreground Sync · v400 R5</strong><div id="wlp-auto-sync-canary-status" style="margin-top:4px">Waiting…</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><button id="wlp-auto-sync-canary-export" type="button" disabled>Export JSON</button></div><div id="wlp-auto-sync-canary-detail" style="margin-top:7px;font-size:12px;opacity:.82"></div></div>';
+    box.innerHTML='<summary style="cursor:pointer;font-weight:600;padding:4px 0;">Cloud sync details</summary><div style="padding-top:6px" aria-live="polite"><strong style="display:block;font-size:12px">Canonical Foreground Sync · v400 R6</strong><div id="wlp-auto-sync-canary-status" style="margin-top:4px">Waiting…</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><button id="wlp-auto-sync-canary-export" type="button" disabled>Export JSON</button></div><div id="wlp-auto-sync-canary-detail" style="margin-top:7px;font-size:12px;opacity:.82"></div></div>';
     const main=document.querySelector('main');if(main){main.prepend(box);}else{document.body.prepend(box);}
     state.panel=box;state.panelSummary=box.querySelector('summary');state.status=box.querySelector('#wlp-auto-sync-canary-status');state.detail=box.querySelector('#wlp-auto-sync-canary-detail');state.exportButton=box.querySelector('#wlp-auto-sync-canary-export');
     state.exportButton.style.cssText='font:inherit;padding:6px 8px;border:1px solid #aeb9b1;border-radius:8px;background:#f7faf7;color:#1c2d22;';state.exportButton.addEventListener('click',exportReport);updateExportButton();
@@ -425,7 +425,7 @@
     }
     return v;
   }
-  async function r4DrainBeforeSource(a,db,meta,cursorMeta,outbox,targetAction,{mustFind=false}={}){
+  async function r4DrainBeforeSource(a,db,meta,cursorMeta,outbox,targetAction,{mustFind=false,acknowledgedLocalEdit=null,independentLocalEdit=null}={}){
     let count=0;
     for(let steps=0;steps<100;steps++){
       const cursor=Number(meta.materializedSyncCursor??meta.lastSyncCursor??0);
@@ -435,7 +435,12 @@
       const first=await r4CompletePrefix(a,pending,cursor);
       if(String(first[0].action_id)===targetAction)return{meta,cursorMeta,count,first};
       if(mustFind&&!pending.some(x=>String(x.action_id)===targetAction))throw new Error('R4 acknowledged source action is outside the ordered feed.');
-      const verified=await r4VerifyPredecessor(a,db,first,outbox);
+      // Only an account Local Edit from the new durable journal may commute
+      // with these separate data layers. A same-row override or official card
+      // / content mutation still uses the original overlap guard before send.
+      const independentTables=new Set(['learning_events','learning_state','learning_sessions','card_learning_metadata','learning_situations','learning_alternatives','learning_alternative_situations','card_classification']);
+      const omit=acknowledgedLocalEdit||(independentLocalEdit&&first.every(x=>independentTables.has(String(x.table_name)))?independentLocalEdit:null);
+      const verified=await r4VerifyPredecessor(a,db,first,omit?outbox.filter(x=>x.mutationId!==omit):outbox);
       const applied=await applyLocal(db,first,meta,cursorMeta,false,[],{cursorFloor:cursor,pinnedOutbox:outbox});
       // Official publication restores need only their own Classification
       // projections; never force unrelated Draft or Local Edit migrations.
@@ -701,6 +706,234 @@
   }
   function localOverrideProjectionMatches(change){if(!change)return true;const p=change.payload||{},wid=String(p.legacy_word_id??'').trim(),all=readLocalOverrides(),deleted=Boolean(change.tombstone)||String(change.operation||'')==='delete'||Boolean(String(p.deleted_at||''));if(deleted)return !all[wid];const expected=localOverrideFromCanonical(p),actual=all[wid];return Boolean(actual&&JSON.stringify(actual)===JSON.stringify(expected));}
 
+  // Local Edit intents are durable, account-bound, and outside the transport
+  // outbox until the current Cloud state has been read. A held card must not
+  // block unrelated learning or publication. No server schema/RPC changes.
+  const LE_PREFIX='local_edit_intent_v2:', LE_REMOTE='wlp_card_local_overrides_v1';
+  const LE_FIELDS=Object.freeze({'Word':'word','IPA':'ipa','Part of Speech':'part_of_speech','Definition':'definition','Synonym(s)':'synonyms','Example Sentence':'example_sentence','Note(s)':'notes','Category':'category','Source':'source','__noteLineBreaks':'note_line_breaks'});
+  const LE_GROUPS=Object.keys(LE_FIELDS).filter(k=>k!=='__noteLineBreaks').map(k=>k==='Note(s)'?[k,'__noteLineBreaks']:[k]);
+  const leOwn=(v,k)=>Object.prototype.hasOwnProperty.call(v||{},k);
+  const leAdmin=()=>localStorage.getItem('wlp:ui-role:v2')==='admin'||sessionStorage.getItem('wlp:session-admin:v1')==='admin';
+  function leFields(v){return Object.fromEntries(Object.keys(LE_FIELDS).map(k=>[k,k==='__noteLineBreaks'?Boolean(v?.[k]):String(v?.[k]??'')]));}
+  function leFromCloud(p){return leFields(Object.fromEntries(Object.entries(LE_FIELDS).map(([k,v])=>[k,p?.[v]])));}
+  function leGroupEquals(a,b,keys){return keys.every(k=>k==='__noteLineBreaks'?Boolean(a?.[k])===Boolean(b?.[k]):String(a?.[k]??'').trim()===String(b?.[k]??'').trim());}
+  const leEqual=(a,b)=>LE_GROUPS.every(g=>leGroupEquals(a,b,g));
+  function leMerge(intent,cloud,{legacyUnverified=false}={}){
+    const base=leFields(intent.base),desired=leFields(intent.desired),remote=leFields(cloud.effective),merged={...remote},conflicts=[];
+    if(intent.kind==='revert'){
+      if(!cloud.active)return{merged:remote,conflicts:[],revert:false};
+      if(!leEqual(base,remote)&&!(intent.baseToken===cloud.token))return{merged:remote,conflicts:[{field:'__revert',keys:[],base,local:cloud.official,cloud:remote}],revert:false};
+      return{merged:leFields(cloud.official),conflicts:[],revert:true};
+    }
+    for(const keys of LE_GROUPS){
+      const changed=!leGroupEquals(base,desired,keys),other=!leGroupEquals(base,remote,keys),same=leGroupEquals(desired,remote,keys);
+      // A browser-only legacy value is not a proven previous Cloud revision:
+      // never silently discard it or promote it over another value.
+      const uncertain=legacyUnverified&&!leGroupEquals(base,intent.official,keys)&&!same;
+      if(!same&&((changed&&other)||uncertain)){
+        conflicts.push({field:keys[0],keys,base:Object.fromEntries(keys.map(k=>[k,base[k]])),local:Object.fromEntries(keys.map(k=>[k,desired[k]])),cloud:Object.fromEntries(keys.map(k=>[k,remote[k]]))});
+      }else if(changed&&!same){for(const k of keys)merged[k]=desired[k];}
+    }
+    return{merged,conflicts,revert:false};
+  }
+  function leResolve(intent,choices){
+    const c=intent.conflict;
+    if(!c||!Array.isArray(c.fields)||!c.fields.length)throw Error('This review has changed. Open it again.');
+    for(const f of c.fields)if(!['mine','cloud'].includes(choices[f.field]))throw Error('Choose a version for every highlighted field.');
+    if(c.fields[0].field==='__revert'){
+      return{kind:choices.__revert==='mine'?'revert':'upsert',base:clone(c.cloud.effective),desired:clone(choices.__revert==='mine'?c.cloud.official:c.cloud.effective),baseHadOverride:c.cloud.active,baseUpdatedAt:c.cloud.updatedAt,baseToken:c.cloud.token,official:clone(c.cloud.official)};
+    }
+    const next=clone(c.merged);
+    for(const f of c.fields)for(const k of f.keys)next[k]=f[choices[f.field]==='mine'?'local':'cloud'][k];
+    return{kind:'upsert',base:clone(c.cloud.effective),desired:next,baseHadOverride:c.cloud.active,baseUpdatedAt:c.cloud.updatedAt,baseToken:c.cloud.token,official:clone(c.cloud.official)};
+  }
+  async function leAccount(db,a=null){
+    const [meta,config,saved]=await Promise.all([getMeta(db,META_KEY),shadowGet(CONFIG_KEY),shadowGet(SESSION_KEY)]);
+    if(!meta?.userId||!meta.deviceKey||!saved?.userId||!config?.url||meta.userId!==saved.userId||String(meta.candidateKey)!==BASE.key||Number(meta.headVersion)!==BASE.head||String(meta.snapshotManifestHash)!==BASE.manifest)throw Error('Sign in to your WLP account on this device before saving an edit.');
+    const origin=new URL(config.url).origin;
+    if(a&&(a.session.userId!==saved.userId||new URL(a.config.url).origin!==origin))throw Error('The signed-in account changed. Your saved edits have not been sent.');
+    return{userId:saved.userId,origin,deviceKey:meta.deviceKey,meta};
+  }
+  const leBound=(i,a)=>i.userId===a.userId&&i.origin===a.origin&&i.deviceKey===a.deviceKey;
+  async function leList(db){const tx=db.transaction(META_STORE,'readonly'),done=txDone(tx),rows=await req(tx.objectStore(META_STORE).getAll());await done;return rows.filter(r=>String(r?.key||'').startsWith(LE_PREFIX)&&r.format==='WLP_LOCAL_EDIT_INTENT_V2');}
+  const leLive=i=>i.status!=='done';
+  async function leChange(db,old,next,{outbox=null,add=null,remove=null,meta=null}={}){
+    const stores=[META_STORE,...(outbox!==null||add||remove?[OUTBOX_STORE]:[])],tx=db.transaction(stores,'readwrite'),done=txDone(tx),s=tx.objectStore(META_STORE);
+    try{
+      const actual=await req(s.get(old.key));
+      if(stableStringify(actual)!==stableStringify(old))throw Error('This edit changed in another tab. Please refresh.');
+      if(meta&&stableStringify(await req(s.get(META_KEY)))!==stableStringify(meta))throw Error('Sync advanced while preparing this edit. It will be retried.');
+      if(outbox!==null){const o=tx.objectStore(OUTBOX_STORE),live=await req(o.getAll());if(stableStringify(live)!==stableStringify(outbox))throw Error('Another action is syncing. Your edit is retained.');if(add)o.add(clone(add));if(remove)o.delete(remove);}
+      s.put(clone(next));await done;
+    }catch(e){try{tx.abort();}catch(_){}await done.catch(()=>{});throw e;}
+    return next;
+  }
+  async function leCardId(wid){
+    const namespace=new Uint8Array('87dc20eddd355ba38bde04bf389874ce'.match(/../g).map(x=>parseInt(x,16))),name=new TextEncoder().encode('card|wid:'+wid),b=new Uint8Array(namespace.length+name.length);b.set(namespace);b.set(name,namespace.length);const d=new Uint8Array(await crypto.subtle.digest('SHA-1',b)).slice(0,16);d[6]=(d[6]&15)|80;d[8]=(d[8]&63)|128;const h=[...d].map(x=>x.toString(16).padStart(2,'0')).join('');return h.replace(/^(........)(....)(....)(....)(............)$/,'$1-$2-$3-$4-$5');
+  }
+  function leSchedule(){if(document.visibilityState==='hidden')return;setTimeout(()=>{void runSync({trigger:'local-edit-intent',receiverOnly:true});},350);}
+  async function leEnqueue(input){
+    if(!leAdmin())throw Error('Admin access is required to edit a card.');
+    const wid=String(input?.wid||'');if(!/^\d+$/.test(wid)||!['upsert','revert'].includes(input.kind))throw Error('Invalid card edit.');
+    if(localStorage.getItem('WLP Canonical Local Edit Pending V1'))throw Error('An older card edit is still syncing. Wait for it to finish before saving another edit.');
+    const db=await openDb();
+    try{
+      const binding=await leAccount(db),id=crypto.randomUUID(),base=leFields(input.base),desired=leFields(input.desired),official=leFields(input.official);
+      if(!input.context||!leBound(input.context,binding)||!Number.isSafeInteger(input.context.cursor)||input.context.cursor>Number(binding.meta.materializedSyncCursor??binding.meta.lastSyncCursor??0))throw Error('This card was opened under a different account or sync state. Reopen it before saving.');
+      if(!String(desired.Word||'').trim()||!String(base.Word||'').trim()||!String(official.Word||'').trim())throw Error('Card text is incomplete.');
+      if(input.kind==='upsert'&&leEqual(base,desired))return{status:'unchanged'};
+      const record={key:LE_PREFIX+id,id,format:'WLP_LOCAL_EDIT_INTENT_V2',userId:binding.userId,origin:binding.origin,deviceKey:binding.deviceKey,wid,kind:input.kind,base,desired,official,baseHadOverride:input.baseHadOverride===true,baseUpdatedAt:String(input.baseUpdatedAt||''),baseCursor:input.context.cursor,baseToken:'',status:'queued',createdAt:new Date().toISOString(),original:{base,desired,official,cache:clone(input.cache||null)},attempt:null,retired:[],resolutions:[]};
+      const tx=db.transaction(META_STORE,'readwrite'),done=txDone(tx),s=tx.objectStore(META_STORE);
+      try{const [m,rows]=await Promise.all([req(s.get(META_KEY)),req(s.getAll())]);if(stableStringify(m)!==stableStringify(binding.meta))throw Error('Sync advanced. Please click Save again.');if(rows.some(r=>String(r?.key||'').startsWith(LE_PREFIX)&&leBound(r,binding)&&r.wid===wid&&leLive(r)))throw Error('This card already has a saved change waiting for sync or review. Your current form is still here.');s.add(record);await done;}catch(e){try{tx.abort();}catch(_){}await done.catch(()=>{});throw e;}
+      void leRender();leSchedule();return{status:'queued',id};
+    }finally{db.close();}
+  }
+  async function leCloud(a,db,i){
+    const cid=await leCardId(i.wid),[card,content,rows]=await Promise.all([getRow(db,'cards',cid),getRow(db,'card_content',cid),a.fetchPaged(LE_REMOTE,'card_id,payload,payload_hash,revision,updated_at,deleted_at','card_id=eq.'+encodeURIComponent(cid))]);
+    if(!card||card.tombstone||card.payload?.card_id!==cid||card.payload?.legacy_key!=='wid:'+i.wid||card.payload?.origin_kind!=='official'||card.payload?.status!=='active'||!content||content.tombstone||content.payload?.card_id!==cid||!/^[a-f0-9]{64}$/i.test(String(content.payloadHash||'')))throw Error('The official card is not available on this device yet.');
+    if(await sha256(stableStringify(content.payload))!==content.payloadHash)throw Error('Official card verification failed; your edit is retained.');
+    if(rows.length>1)throw Error('Cloud returned multiple copies of this card.');
+    const r=rows[0]||null,p=r?.payload;
+    if(r&&(r.card_id!==cid||p?.card_id!==cid||String(p?.legacy_word_id)!==i.wid||Number(p.revision)!==Number(r.revision)||!Number.isSafeInteger(Number(p.revision))||Number(p.revision)<1||Boolean(r.deleted_at)!==Boolean(p.deleted_at)||await sha256(stableStringify(p))!==r.payload_hash||Object.values(LE_FIELDS).some(k=>k==='note_line_breaks'?typeof p[k]!=='boolean':typeof p[k]!=='string')))throw Error('Cloud card edit verification failed; your edit is retained.');
+    const official=leFromCloud(content.payload),active=Boolean(r&&!p.deleted_at),effective=active?leFromCloud(p):official;
+    return{cid,content,remote:r,official,active,effective,updatedAt:active?String(p.updated_at||''):'',token:content.payloadHash+'|'+String(r?.payload_hash||'missing')};
+  }
+  async function leLegacyUnverified(a,i,c){
+    if(!i.baseHadOverride||i.baseToken||leEqual(i.base,c.effective)&&c.active)return false;
+    // The original browser copy may be a prior acknowledged revision. Prove
+    // that from the ordered feed rather than guessing from wall-clock times.
+    const rows=await a.fetchPaged(CHANGE_TABLE,'change_seq,candidate_key,head_version,table_name,row_key,operation,changed_fields,mutation_id,action_id,device_key,payload_hash,payload,tombstone,server_at','table_name=eq.'+LOCAL_OVERRIDE_TABLE+'&row_key=eq.'+encodeURIComponent(c.cid)+'&change_seq=lte.'+Number(i.baseCursor||0)+'&order=change_seq.desc');
+    const match=rows.find(r=>r.candidate_key===BASE.key&&Number(r.head_version)===BASE.head&&r.row_key===c.cid&&!r.tombstone&&!r.payload?.deleted_at&&String(r.payload?.updated_at||'')===i.baseUpdatedAt&&leEqual(i.base,leFromCloud(r.payload)));
+    if(!match||await sha256(stableStringify(match.payload))!==match.payload_hash)return true;
+    const full=await fetchChangesForAction(a,match.action_id);if(!full.some(r=>r.change_seq===match.change_seq&&r.payload_hash===match.payload_hash))return true;
+    await verifyChanges(full);await r4VerifyLedger(a,full);return false;
+  }
+  function leCloudView(c){return{effective:c.effective,official:c.official,active:c.active,updatedAt:c.updatedAt,token:c.token};}
+  async function leBuild(i,c,merged,revert,meta){
+    const r=c.remote,p=r?.payload,now=new Date().toISOString(),payload=revert?{...p,revision:Number(p.revision)+1,updated_at:now,updated_by_device:meta.deviceKey,deleted_at:now}:{card_id:c.cid,legacy_word_id:Number(i.wid),...Object.fromEntries(Object.entries(LE_FIELDS).map(([k,v])=>[v,merged[k]])),base_official_content_hash:c.content.payloadHash,revision:r?Number(p.revision)+1:1,updated_at:now,updated_by_device:meta.deviceKey,deleted_at:null};
+    const keys=['word','ipa','part_of_speech','definition','synonyms','example_sentence','notes','category','source','note_line_breaks','base_official_content_hash','revision','updated_at','updated_by_device','deleted_at'],mutation={schemaVersion:1,baseAuthority:{candidateKey:meta.candidateKey,headVersion:Number(meta.headVersion),snapshotManifestHash:meta.snapshotManifestHash},deviceKey:meta.deviceKey,actionId:crypto.randomUUID(),createdAt:now,diagnosticOnly:false,candidateOnly:false,canonicalLocalEditWrite:true,canonicalLocalEditRevert:revert,transportEligible:true,status:'pending',mutationId:crypto.randomUUID(),mutationKind:'upsert',tableName:LOCAL_OVERRIDE_TABLE,rowKey:c.cid,precondition:r?{payloadHash:r.payload_hash}:{mustBeMissing:true},changedFields:keys.filter(k=>!r||stableStringify(p[k]??null)!==stableStringify(payload[k]??null)),payload,payloadHash:await sha256(stableStringify(payload))};
+    mutation.mutationHash=await sha256(stableStringify(mutation));validateSourceActionRows([mutation]);return mutation;
+  }
+  async function leFinishNoWrite(db,i,c,binding){
+    const saved=readLocalOverrides()[i.wid]||null;
+    // Explicitly reviewed/no-op result; archive the pre-existing browser text
+    // before changing the compatibility projection.
+    const next={...i,status:'committed',result:i.attempt?'acknowledged':'already-current',projectionBefore:leOwn(i,'projectionBefore')?clone(i.projectionBefore):clone(saved),accepted:leCloudView(c),conflict:null};
+    await leChange(db,i,next,{outbox:[],meta:binding.meta});
+    if(c.active)materializeLocalOverrideLocal({payload:c.remote.payload,operation:'upsert'},{force:true});
+    else if(saved){const all=readLocalOverrides();delete all[i.wid];localStorage.setItem(LOCAL_OVERRIDE_STORAGE_KEY,JSON.stringify(all,null,2));window.dispatchEvent(new CustomEvent('wlp-local-edits-canonical-changed',{detail:{source:'local-edit-intent',changedWids:[i.wid]}}));}
+    await leChange(db,next,{...next,status:'done',finishedAt:new Date().toISOString()},{outbox:[],meta:binding.meta});
+  }
+  async function lePrepare(a,db,meta){
+    if(localStorage.getItem('WLP Canonical Local Edit Pending V1'))return false;
+    const pending=(await leList(db)).filter(leLive);if(!pending.length)return false;
+    const account=await leAccount(db,a);
+    const candidates=pending.filter(i=>leBound(i,account)&&['queued','committed'].includes(i.status)).sort((x,y)=>x.createdAt.localeCompare(y.createdAt));
+    if(!candidates.length)return false;
+    const head=await fetchHead(a);if(head.candidate_key!==BASE.key||Number(head.head_version)!==BASE.head||head.snapshot_manifest_hash!==BASE.manifest)throw Error('Cloud authority changed; card edits remain saved.');
+    for(const i of candidates){
+      try{
+        const c=await leCloud(a,db,i);
+        if((await fetchChangesAfter(a,Number(meta.materializedSyncCursor??meta.lastSyncCursor??0))).length){state.pendingReceiverRun={trigger:'local-edit-remote-advanced',receiverOnly:true};return false;}
+        if(i.status==='committed'){await leFinishNoWrite(db,i,c,account);continue;}
+        const result=leMerge(i,c,{legacyUnverified:await leLegacyUnverified(a,i,c)});
+        if(result.conflicts.length){
+          await leChange(db,i,{...i,status:'review',conflict:{id:crypto.randomUUID(),cloud:leCloudView(c),merged:result.merged,fields:result.conflicts}},{outbox:[],meta:account.meta});
+          continue; // A true conflict holds only this one card.
+        }
+        if(!result.revert&&leEqual(result.merged,c.effective)){await leFinishNoWrite(db,i,c,account);continue;}
+        const revert=result.revert||c.active&&leEqual(result.merged,c.official);
+        if(revert&&!c.active){await leFinishNoWrite(db,i,c,account);continue;}
+        if(!String(result.merged.Word||'').trim())throw Error('A card needs a word before it can be saved.');
+        const mutation=await leBuild(i,c,result.merged,revert,meta);
+        const next={...i,status:'staged',beforeCache:clone(readLocalOverrides()[i.wid]||null),attempt:{mutation,phase:'unsent',token:c.token}};
+        await leChange(db,i,next,{outbox:[],add:mutation,meta:account.meta});
+        state.pendingSourceRun={trigger:'local-edit-intent-staged',expectedActionId:mutation.actionId};return true;
+      }catch(e){
+        // Per-card errors do not poison the transport outbox. Unknown storage
+        // races are left queued; user sees the retained edit with Retry.
+        if(isTransientReceiverNetworkError(e))throw e;
+        if(String(e?.message||'').includes('Another action is syncing')||String(e?.message||'').includes('Sync advanced'))return false;
+        try{const latest=await getMeta(db,i.key);if(stableStringify(latest)===stableStringify(i))await leChange(db,i,{...i,status:i.status==='committed'?'committed':'waiting',issue:String(e?.message||e)});}catch(_){}
+      }
+    }
+    return false;
+  }
+  async function leOwnedAttempt(db,rows,a){
+    if(rows.length!==1||rows[0].tableName!==LOCAL_OVERRIDE_TABLE)return null;
+    const found=(await leList(db)).find(i=>i.status==='staged'&&i.attempt?.mutation?.actionId===rows[0].actionId);
+    if(!found)return null;
+    const binding=await leAccount(db,a);
+    if(!leBound(found,binding)||stableStringify(found.attempt.mutation)!==stableStringify(rows[0]))throw Error('Saved card edit does not match its pending sync action.');
+    return found;
+  }
+  async function leLedger(a,i){
+    const m=i.attempt.mutation,[ack,rows,changes]=await Promise.all([fetchAck(a,m.actionId),fetchMutationsForAction(a,m.actionId),fetchChangesForAction(a,m.actionId)]);
+    if(!ack&&!rows.length&&!changes.length)return{status:'absent'};
+    const matches=rows.length===1&&rows[0].mutation_id===m.mutationId&&rows[0].action_id===m.actionId&&rows[0].device_key===m.deviceKey&&rows[0].table_name===m.tableName&&rows[0].row_key===m.rowKey;
+    if(matches&&!ack&&!changes.length&&rows[0].status==='conflict')return{status:'conflict'};
+    if(matches&&ack?.status==='applied'&&rows[0].status==='applied'&&changes.length===1&&changes[0].mutation_id===m.mutationId&&changes[0].row_key===m.rowKey&&changes[0].payload_hash===m.payloadHash){await verifyChanges(changes);await r4VerifyLedger(a,changes);return{status:'applied',changes};}
+    throw Error('The previous card edit outcome is not fully verified. It remains saved.');
+  }
+  async function leRetire(db,i,outbox,reason){
+    const m=i.attempt.mutation;
+    const next={...i,status:'queued',attempt:null,retired:[...i.retired,{...i.attempt,reason,at:new Date().toISOString()}]};
+    await leChange(db,i,next,{outbox,remove:m.mutationId});
+    state.sourceFailure=null;
+    state.pendingReceiverRun={trigger:'local-edit-retry-after-pull',receiverOnly:true};
+  }
+  async function leResolveOrRetry(id,conflictId,choices){
+    if(!leAdmin())throw Error('Admin access required.');
+    const db=await openDb();
+    try{const b=await leAccount(db),i=await getMeta(db,LE_PREFIX+id);if(!i||!leBound(i,b))throw Error('This saved edit belongs to a different account.');
+      let next;
+      if(i.status==='waiting')next={...i,status:'queued',issue:null};
+      else if(i.status==='review'&&i.conflict?.id===conflictId)next={...i,...leResolve(i,choices),status:'queued',conflict:null,resolutions:[...i.resolutions,{conflict:i.conflict,choices,at:new Date().toISOString()}]};
+      else throw Error('This review has changed. Please refresh.');
+      await leChange(db,i,next);void leRender();leSchedule();
+    }finally{db.close();}
+  }
+  let leRenderSerial=0;
+  async function leRender(){
+    if(!['home','local-edit','local-edits'].includes(state.pageKind))return;
+    const turn=++leRenderSerial;let db;
+    try{
+      if(await unconfiguredBrowser())return;
+      db=await openDb();const b=await leAccount(db),pending=(await leList(db)).filter(i=>leBound(i,b)&&leLive(i));if(turn!==leRenderSerial)return;
+      let panel=document.getElementById('wlp-saved-card-edits');
+      if(!pending.length){panel?.remove();return;}
+      if(!panel){panel=document.createElement('section');panel.id='wlp-saved-card-edits';panel.style.cssText='margin:12px 0;padding:14px;border:1px solid #b9cec2;border-radius:14px;background:#f4f8f4;color:#1b3e30;font:14px/1.45 system-ui,sans-serif;overflow-wrap:anywhere;';panel.setAttribute('aria-label','Saved card changes');(document.querySelector('main')||document.body).prepend(panel);}
+      // Do not reset choices while the user is in the middle of reviewing.
+      const signature=stableStringify(pending.map(i=>[i.id,i.status,i.conflict?.id,i.issue]));if(panel.dataset.signature===signature)return;panel.dataset.signature=signature;panel.replaceChildren();
+      const el=(tag,txt,parent)=>{const node=document.createElement(tag);if(txt!=null)node.textContent=txt;parent?.append(node);return node;};
+      const heading=el('h2','Saved card changes',panel);heading.style.cssText='font-size:17px;margin:0 0 8px;';
+      for(const i of pending){
+        const row=el('div',null,panel);row.style.cssText='padding:10px 0;border-top:1px solid #d8e3db';
+        el('strong',i.desired.Word||i.base.Word||'Card '+i.wid,row);
+        if(i.status==='review'){
+          const msg=el('p','This card was changed elsewhere. Choose the version to keep for each differing item. Other cards can continue syncing.',row);msg.style.margin='5px 0';
+          const choices={},fields=i.conflict.fields;
+          for(const f of fields){
+            const group=el('fieldset',null,row);group.style.cssText='min-width:0;border:1px solid #cbdacf;border-radius:9px;margin:10px 0;padding:10px';
+            el('legend',f.field==='__revert'?'Revert to official card':f.field,group);
+            for(const option of ['mine','cloud']){
+              const label=el('label',null,group);label.style.cssText='display:block;padding:7px;border-bottom:1px solid #dce6df';
+              const radio=el('input',null,label);radio.type='radio';radio.name='wlp-'+i.id+'-'+f.field;radio.value=option;radio.addEventListener('change',()=>{choices[f.field]=option;button.disabled=fields.some(x=>!choices[x.field]);});
+              el('strong',option==='mine'?(f.field==='__revert'?' Restore official version':' My change'):' Cloud version',label);
+              const value=option==='mine'?f.local:f.cloud;
+              const preview=el('div',f.field==='__revert'?Object.keys(LE_FIELDS).filter(k=>k!=='__noteLineBreaks').map(k=>k+': '+String(value[k]??'')).join('\n'):String(value[f.field]??'')||'(Empty)',label);preview.style.cssText='white-space:pre-wrap;padding:5px 0 2px';
+            }
+          }
+          const button=el('button','Apply selected changes',row);button.disabled=true;button.type='button';button.style.cssText='padding:9px 12px;border:1px solid #80a693;border-radius:8px;background:#dcece1;color:#1b3e30;font:inherit;font-weight:600';const note=el('p','',row);
+          button.addEventListener('click',async()=>{button.disabled=true;try{await leResolveOrRetry(i.id,i.conflict.id,choices);note.textContent='Saved. Syncing…';}catch(e){note.textContent=String(e.message||e);button.disabled=false;}});
+        }else{
+          el('p',i.status==='waiting'?'Saved on this device. Could not finish syncing this card.':i.status==='staged'?'Saved on this device. Waiting for sync confirmation.':'Saved on this device · waiting to sync.',row);
+          const button=el('button','Retry sync',row);button.type='button';button.style.cssText='padding:7px 11px;border:1px solid #80a693;border-radius:7px;background:#e2eee5;color:#1b3e30;font:inherit';button.addEventListener('click',async()=>{button.disabled=true;try{if(i.status==='waiting')await leResolveOrRetry(i.id,null,{});else leSchedule();}catch(e){el('p',String(e.message||e),row);}finally{button.disabled=false;}});
+        }
+      }
+    }catch(_){/* Existing setup/sync diagnostics handle missing account/storage. */}finally{db?.close();}
+  }
+
   async function predictMaterialized(db,changes){const before=await fingerprintMirror(db),map=new Map(before.rows.map(x=>[identity(x.tableName,x.rowKey),x]));for(const x of changes){if(String(x.table_name||'')===LOCAL_OVERRIDE_TABLE)continue;map.set(identity(x.table_name,x.row_key),{tableName:String(x.table_name),rowKey:String(x.row_key),tombstone:Boolean(x.tombstone),payloadHash:String(x.payload_hash)});}const rows=[...map.values()].sort((a,b)=>identity(a.tableName,a.rowKey).localeCompare(identity(b.tableName,b.rowKey)));return{before,rowCount:rows.length,manifestHash:await sha256(stableStringify(rows))};}
   async function materializeClassificationLocal(db,change){
     if(!change)return;
@@ -739,9 +972,19 @@
     const nextMeta={...meta,lastSyncCursor:committedCursor,lastSuccessfulSyncAt:appliedAt,materializedSyncCursor:committedCursor,materializedManifestHash:predicted.manifestHash,materializedCanonicalRowCount:predicted.rowCount,syncOverlayApplied:true,revisionSource:'wlp_sync_changes_v1-foreground-production',materializedAt:appliedAt};
     tx.objectStore(META_STORE).put(nextMeta);
     tx.objectStore(META_STORE).put({...(cursorMeta||{}),key:CURSOR_KEY,lastSyncCursor:committedCursor,lastSuccessfulSyncAt:appliedAt,candidateKey:BASE.key,headVersion:BASE.head,snapshotManifestHash:BASE.manifest,materializedManifestHash:predicted.manifestHash,materializedCanonicalRowCount:predicted.rowCount});
+    let committedEdit=null;
+    if(isSource&&verified.localOverrideChange&&outboxMutations.length===1){
+      const m=outboxMutations[0],records=await req(tx.objectStore(META_STORE).getAll());
+      const journal=records.find(r=>String(r?.key||'').startsWith(LE_PREFIX)&&r.status==='staged'&&r.attempt?.mutation?.mutationId===m.mutationId);
+      if(journal){
+        if(stableStringify(journal.attempt.mutation)!==stableStringify(m)||journal.userId!==meta.userId||journal.deviceKey!==meta.deviceKey||verified.actionId!==m.actionId){try{tx.abort();}catch(_){}await finished.catch(()=>{});throw Error('Local Edit journal differs from verified source action.');}
+        committedEdit={...journal,status:'committed',committedCursor,cacheBeforeCommit:clone(readLocalOverrides()[journal.wid]||null)};
+        tx.objectStore(META_STORE).put(committedEdit);
+      }
+    }
     if(isSource)for(const m of outboxMutations)tx.objectStore(OUTBOX_STORE).delete(m.mutationId);
     await finished;
-    if(verified.localOverrideChange)materializeLocalOverrideLocal(verified.localOverrideChange);
+    if(verified.localOverrideChange)materializeLocalOverrideLocal(verified.localOverrideChange,{force:Boolean(committedEdit)});
     if(verified.changeShape==='account-restore')for(const change of verified.restoreChanges||[]){if(String(change.table_name||'')===LOCAL_OVERRIDE_TABLE)materializeLocalOverrideLocal(change,{force:true});}
     const after=await fingerprintMirror(db);if(after.rowCount!==predicted.rowCount||after.manifestHash!==predicted.manifestHash)throw new Error('Foreground Sync post-commit mirror fingerprint mismatch.');
     if(verified.classificationChange)await materializeClassificationLocal(db,verified.classificationChange);
@@ -873,7 +1116,7 @@
           return clone(state.report);
         }
       }
-      let serverResult=null,changes=[],actionId='',sourceRows=[],expectedOutboxAfter=0,precedingRows=0;
+      let serverResult=null,changes=[],actionId='',sourceRows=[],expectedOutboxAfter=0,precedingRows=0,ownedEdit=null,ownedLedger=null;
       if(outbox.length){
         role='source';
         if(recoveryPlan?.recoverable){sourceRows=recoveryPlan.selectedRows.slice();expectedOutboxAfter=outbox.length-sourceRows.length;}
@@ -888,21 +1131,72 @@
             role='receiver-reconcile';changes=remoteMatch;actionId=String(remoteMatch[0]?.action_id||'');recoveredPendingOutbox=true;
           }
         }
-        if(role==='source'){
-          const pre=await r4DrainBeforeSource(a,db,meta,cursorMeta,outbox,actionId);
+        if(role==='source'&&shape==='local-edit'){
+          ownedEdit=await leOwnedAttempt(db,sourceRows,a);
+          if(ownedEdit){
+            ownedLedger=await leLedger(a,ownedEdit);
+            if(ownedLedger.status==='conflict'){
+              await leRetire(db,ownedEdit,outbox,'verified-terminal-conflict');
+              return {summary:{pass:true,deferred:true,role:'local-edit-review-retry'}};
+            }
+            if(ownedLedger.status==='absent'&&ownedEdit.attempt.phase==='unsent'&&(await fetchChangesAfter(a,cursorBefore)).length){
+              await leRetire(db,ownedEdit,outbox,'unsent-predecessor');
+              return {summary:{pass:true,deferred:true,role:'local-edit-rebase'}};
+            }
+            if(ownedLedger.status==='absent'&&ownedEdit.attempt.phase==='sent'){
+              // A prior request could have been interrupted before its reply.
+              // If a newer override now exists, retry only the EXACT old
+              // CAS envelope. We never replace an uncertain action with new
+              // identifiers until its terminal conflict is proven in the ledger.
+              const m=sourceRows[0],c=await leCloud(a,db,ownedEdit),r=c.remote;
+              const superseded=Boolean(r&&Number(r.revision)>=Number(m.payload.revision)&&(m.precondition.mustBeMissing===true||m.precondition.payloadHash!==r.payload_hash));
+              if(superseded){
+                const reply=await a.rest(`rpc/${APPLY_RPC}`,{method:'POST',body:{p_device_key:String(meta.deviceKey||''),p_mutations:clone(sourceRows)}});
+                const outcome=Array.isArray(reply.data)?reply.data[0]:reply.data;
+                ownedLedger=await leLedger(a,ownedEdit);
+                if(ownedLedger.status==='conflict'&&outcome?.status==='conflict'){
+                  await leRetire(db,ownedEdit,outbox,'verified-terminal-conflict-after-interruption');return {summary:{pass:true,deferred:true,role:'local-edit-review-retry'}};
+                }
+                if(ownedLedger.status!=='applied')throw Error('The previous card change has no confirmed outcome. It remains saved.');
+              }
+            }
+            if(ownedLedger.status==='applied'){
+              changes=ownedLedger.changes;serverResult={status:'applied',applied:true,recoveredFromVerifiedLedger:true};
+              const post=await r4DrainBeforeSource(a,db,meta,cursorMeta,outbox,actionId,{mustFind:true,acknowledgedLocalEdit:sourceRows[0].mutationId});
+              meta=post.meta;cursorMeta=post.cursorMeta;precedingRows+=post.count;
+              if(stableStringify(changes)!==stableStringify(post.first))throw Error('Saved card edit differs from the ordered Cloud action.');
+            }
+          }
+        }
+        if(role==='source'&&ownedLedger?.status!=='applied'){
+          let pre;
+          try{pre=await r4DrainBeforeSource(a,db,meta,cursorMeta,outbox,actionId,{independentLocalEdit:ownedEdit?sourceRows[0].mutationId:null});}
+          catch(error){
+            if(ownedEdit?.attempt.phase==='unsent'&&String(error?.message||'').startsWith('R5 predecessor overlaps staged changes;')&&(await leLedger(a,ownedEdit)).status==='absent'){
+              await leRetire(db,ownedEdit,outbox,'unsent-predecessor-race');return {summary:{pass:true,deferred:true,role:'local-edit-rebase'}};
+            }
+            throw error;
+          }
           meta=pre.meta;cursorMeta=pre.cursorMeta;precedingRows+=pre.count;
+          if(ownedEdit&&ownedEdit.attempt.phase==='unsent')ownedEdit=await leChange(db,ownedEdit,{...ownedEdit,attempt:{...ownedEdit.attempt,phase:'sent'}},{outbox,meta});
           const raw=await a.rest(`rpc/${APPLY_RPC}`,{method:'POST',body:{p_device_key:String(meta.deviceKey||''),p_mutations:clone(sourceRows)}});serverResult=Array.isArray(raw.data)?raw.data[0]:raw.data;
           if(!serverResult||typeof serverResult!=='object')throw new Error('Foreground Sync apply RPC returned no JSON result.');
-          if(serverResult.status==='conflict')throw new Error(`Server preserved conflict ${serverResult.conflictId||'unknown'}; outbox retained for manual resolution.`);
+          if(serverResult.status==='conflict'){
+            if(ownedEdit&&(await leLedger(a,ownedEdit)).status==='conflict'){
+              await leRetire(db,ownedEdit,outbox,'verified-terminal-conflict');return {summary:{pass:true,deferred:true,role:'local-edit-review-retry'}};
+            }
+            throw new Error(`Server preserved conflict ${serverResult.conflictId||'unknown'}; outbox retained for manual resolution.`);
+          }
           if(serverResult.status!=='applied'||serverResult.applied!==true)throw new Error(`Foreground Sync apply did not return applied status (${serverResult.status||'unknown'}).`);
           changes=await fetchChangesForAction(a,actionId);
-          const post=await r4DrainBeforeSource(a,db,meta,cursorMeta,outbox,actionId,{mustFind:true});
+          if(ownedEdit){const receipt=await leLedger(a,ownedEdit);if(receipt.status!=='applied'||stableStringify(receipt.changes)!==stableStringify(changes))throw Error('Local Edit acknowledgement is incomplete.');}
+          const post=await r4DrainBeforeSource(a,db,meta,cursorMeta,outbox,actionId,{mustFind:true,acknowledgedLocalEdit:ownedEdit?sourceRows[0].mutationId:null});
           meta=post.meta;cursorMeta=post.cursorMeta;precedingRows+=post.count;
           if(stableStringify(changes)!==stableStringify(post.first))throw new Error('R4 source action differs from complete ordered prefix.');
         }
       }else{
         role='receiver';const pending=await fetchChangesAfter(a,cursorBefore);
-        if(pending.length===0){const classificationRepaired=Number(classificationOverlayRepair?.classificationWrites||0),draftRepaired=Number(draftOverlayRepair?.draftWrites||0),repaired=classificationRepaired+draftRepaired,repairLabel=draftRepaired?`Draft local projection repaired from Canonical Cloud (${draftRepaired} Draft${draftRepaired===1?'':'s'}).`:classificationRepaired?`Classification local projection repaired from Canonical overlay (${classificationRepaired} row(s)).`:'No remote change was available. Nothing was written.';state.report={format:REPORT_FORMAT,version:REPORT_VERSION,appVersion:APP_VERSION,generatedAt:new Date().toISOString(),mode:REPORT_MODE,summary:{role:repaired?'receiver-projection-repair':'receiver-noop',trigger,cursorBefore,cursorAfter:cursorBefore,outboxBefore:0,outboxAfter:0,changeRows:0,classificationProjectionWrites:classificationRepaired,draftProjectionWrites:draftRepaired,blockingIssues:0,pass:true},issues:{blocking:[],warnings:[repaired?`${repairLabel} Cursor was not advanced.`:repairLabel]},invariants:{manualCloudShadowFallbackPreserved:true,noServiceWorkerSync:true}};setStatus(repaired?'PASS · Canonical local projection repaired.':'READY · No new Canonical changes to pull.',true,`cursor ${cursorBefore} · outbox 0${classificationRepaired?` · ${classificationRepaired} Classification row(s) repaired`:''}${draftRepaired?` · ${draftRepaired} Draft(s) repaired`:''}`);await reportOfficialProjection(a,db,cursorBefore);return clone(state.report);}
+        if(pending.length===0){const classificationRepaired=Number(classificationOverlayRepair?.classificationWrites||0),draftRepaired=Number(draftOverlayRepair?.draftWrites||0),repaired=classificationRepaired+draftRepaired,repairLabel=draftRepaired?`Draft local projection repaired from Canonical Cloud (${draftRepaired} Draft${draftRepaired===1?'':'s'}).`:classificationRepaired?`Classification local projection repaired from Canonical overlay (${classificationRepaired} row(s)).`:'No remote change was available. Nothing was written.';state.report={format:REPORT_FORMAT,version:REPORT_VERSION,appVersion:APP_VERSION,generatedAt:new Date().toISOString(),mode:REPORT_MODE,summary:{role:repaired?'receiver-projection-repair':'receiver-noop',trigger,cursorBefore,cursorAfter:cursorBefore,outboxBefore:0,outboxAfter:0,changeRows:0,classificationProjectionWrites:classificationRepaired,draftProjectionWrites:draftRepaired,blockingIssues:0,pass:true},issues:{blocking:[],warnings:[repaired?`${repairLabel} Cursor was not advanced.`:repairLabel]},invariants:{manualCloudShadowFallbackPreserved:true,noServiceWorkerSync:true}};setStatus(repaired?'PASS · Canonical local projection repaired.':'READY · No new Canonical changes to pull.',true,`cursor ${cursorBefore} · outbox 0${classificationRepaired?` · ${classificationRepaired} Classification row(s) repaired`:''}${draftRepaired?` · ${draftRepaired} Draft(s) repaired`:''}`);if(!await lePrepare(a,db,meta))await reportOfficialProjection(a,db,cursorBefore);return clone(state.report);}
         changes=await r4CompletePrefix(a,pending,cursorBefore);actionId=String(changes[0]?.action_id||'');
       }
       const verified=await verifyChanges(changes);if(actionId!==verified.actionId)throw new Error('Foreground Sync action identity mismatch.');
@@ -946,7 +1240,7 @@
       else if(completedBatch&&completedBatch.totalActions>1){setStatus('PASS · Pending outbox recovery batch completed.',true,`outbox ${completedBatch.initialOutbox} → 0 · ${completedBatch.completed.length}/${completedBatch.totalActions} action(s) recovered · last cursor ${committedCursor}.`);}
       else{setStatus(role==='source'?`PASS · ${targetLabel} ${recoveredPendingOutbox?'recovered from pending outbox':'auto-pushed'} at cursor ${committedCursor}.`:`PASS · ${targetLabel} auto-pulled at cursor ${committedCursor}.`,true,`outbox ${outboxBefore} → ${outboxAfter} · ${changes.length} change(s) · ${retry.length-sameActionRetry.length} later remote row(s) pending · manual Cloud Shadow remains available.`);}
       const pendingRemoteRows=Math.max(0,retry.length-sameActionRetry.length);
-      if(outboxAfter===0&&pendingRemoteRows>0)state.pendingReceiverRun={trigger:'receiver-backlog-continue',receiverOnly:true};
+      if(outboxAfter===0&&(pendingRemoteRows>0||(await leList(db)).some(i=>['queued','committed'].includes(i.status)&&i.userId===a.session.userId)))state.pendingReceiverRun={trigger:'receiver-backlog-continue',receiverOnly:true};
       window.dispatchEvent(new CustomEvent('wlp-canonical-auto-sync-complete',{detail:{pass:true,role,actionId,wordId:verified.wordId,localDraftId:verified.localDraftId||'',draftCardId:verified.draftCardId||'',localEditShape:verified.localEditShape||null,localEditWordId:verified.localEditWordId||'',localEditCardId:verified.localEditCardId||'',sessionId:verified.sessionId||'',eventType:verified.eventType,changeShape:verified.changeShape,actionSource:verified.actionSource,metadataRowKey:verified.metadataRowKey||'',situationRowKey:verified.situationRowKey||'',alternativeRowKey:verified.alternativeRowKey||'',linkRowKeys:verified.linkRowKeys||[],cursorAfter:committedCursor,outboxAfter,pendingRemoteChangeRows:pendingRemoteRows,recoveryBatchCompleted:Boolean(completedBatch)}}));window.dispatchEvent(new CustomEvent('wlp-canonical-review-candidate-refresh'));if(pendingRemoteRows===0&&outboxAfter===0)await reportOfficialProjection(a,db,committedCursor);return clone(state.report);
     }catch(error){
       const message=error?.message||String(error);
@@ -958,7 +1252,7 @@
       state.report={format:REPORT_FORMAT,version:REPORT_VERSION,appVersion:APP_VERSION,generatedAt:new Date().toISOString(),mode:REPORT_MODE,summary:{role,trigger,blockingIssues:1,pass:false},issues:{blocking:[message],warnings:['Automatic sync stopped. The source outbox is intentionally not cleaned up on failure; use Cloud Shadow manual steady sync as fallback.']},invariants:{manualCloudShadowFallbackPreserved:true,sourceOutboxRetainedOnFailure:true,noServiceWorkerSync:true,noConflictAutoOverwrite:true}};if(role==='source')state.sourceFailure={message,report:clone(state.report)};setStatus(`CHECK · ${message}`,false,'Do not stage another write. Manual Cloud Shadow steady sync remains the fallback.',{forcePanel:true});window.dispatchEvent(new CustomEvent('wlp-canonical-auto-sync-complete',{detail:{pass:false,role,error:message}}));return clone(state.report);
     }finally{
       try{db?.close();}catch(_){}
-      state.busy=false;updateExportButton();
+      state.busy=false;updateExportButton();void leRender();
       const queuedSource=state.pendingSourceRun;state.pendingSourceRun=null;
       const queuedReceiver=state.pendingReceiverRun;state.pendingReceiverRun=null;
       if(queuedSource){
@@ -995,6 +1289,8 @@
   }
   function init(){
     window.addEventListener('wlp-canonical-outbox-staged',onStaged);
+    window.addEventListener('online',()=>{if(state.defaultReceiverEnabled)leSchedule();});
+    window.addEventListener('focus',()=>{void leRender();});
     const params=new URLSearchParams(location.search),explicitReceiver=params.get(RECEIVER_FLAG)==='1',receiverDisabled=params.get(RECEIVER_DISABLE_FLAG)==='0',recoveryDisabled=params.get(RECOVERY_DISABLE_FLAG)==='0',audit=params.get(AUDIT_FLAG)==='1',reviewPage=/(^|\/)review(?:\.html)?\/?$/i.test(location.pathname),studyPage=/(^|\/)batch(?:\.html)?\/?$/i.test(location.pathname),progressPage=/(^|\/)progress(?:\.html)?\/?$/i.test(location.pathname),studyHubPage=/(^|\/)study-hub(?:\.html)?\/?$/i.test(location.pathname),deckBrowserPage=/(^|\/)deck-browser(?:\.html)?\/?$/i.test(location.pathname),learningMetadataPage=/(^|\/)editor-learning-metadata(?:\.html)?\/?$/i.test(location.pathname),classificationPage=/(^|\/)editor-classification(?:\.html)?\/?$/i.test(location.pathname),draftNewPage=/(^|\/)editor-new-card(?:\.html)?\/?$/i.test(location.pathname),draftsPage=/(^|\/)editor-drafts(?:\.html)?\/?$/i.test(location.pathname),draftEditPage=/(^|\/)editor-draft-edit(?:\.html)?\/?$/i.test(location.pathname),localEditsPage=/(^|\/)editor-local-edits(?:\.html)?\/?$/i.test(location.pathname),localEditPage=/(^|\/)editor-local-edit(?:\.html)?\/?$/i.test(location.pathname);
     const scriptPath=(()=>{try{return new URL(document.currentScript?.src||'./canonical-auto-sync-canary.js',location.href).pathname;}catch(_){return '';}})(),appRoot=scriptPath?scriptPath.replace(/\/[^/]*$/,'/'):'';
     const homePage=Boolean(appRoot)&&(location.pathname===appRoot||location.pathname===`${appRoot}index`||location.pathname===`${appRoot}index.html`);
@@ -1003,6 +1299,7 @@
     state.pendingOutboxRecoveryEnabled=!recoveryDisabled;
     state.pageKind=homePage?'home':reviewPage?'review':studyPage?'study':progressPage?'progress':studyHubPage?'study-hub':deckBrowserPage?'deck-browser':learningMetadataPage?'learning-metadata':classificationPage?'classification':draftNewPage?'draft-new':draftsPage?'drafts':draftEditPage?'draft-edit':localEditsPage?'local-edits':localEditPage?'local-edit':'';
     state.auditEnabled=audit||explicitReceiver;
+    void leRender();
     state.lastReceipt=readLastReceipt();
     if(state.auditEnabled){makePanel();if(state.lastReceipt)setStatus('AUDIT · Last Sync receipt available.',true,'A new receiver check will still run; if it is a no-op, Export Last Sync JSON keeps the preceding material sync receipt.');}
     if(defaultForegroundReceiver){
@@ -1014,7 +1311,7 @@
       setTimeout(()=>{void runSync({trigger:'receiver-page-load-canary',receiverOnly:true});},150);
     }
   }
-  const publicApi=Object.freeze({version:9,canWaitForStudyAppend:r5CanWaitForStudyAppend,cardPairTypes:['official-card-bootstrap','draft-card-create','draft-card-delete','draft-card-promote'],pairEventTypes:[...PAIR_EVENT_TYPES],eventOnlyTypes:[...EVENT_ONLY_TYPES,'activity:event:study-encounter','interaction:event:card-study','standard:event','standard:rating_correction','ai:event'],singleRowTypes:['draft:card_content:upsert','standard:learning_sessions:insert','card_learning_metadata:upsert','learning_situations:upsert','learning_alternatives:upsert','card_classification:upsert','card_local_overrides:upsert'],runSync,getReport:()=>clone(state.report),getLastReceipt:()=>clone(state.lastReceipt)});
+  const publicApi=Object.freeze({version:10,saveLocalEdit:leEnqueue,readLocalEditContext:async()=>{const db=await openDb();try{const b=await leAccount(db);return {userId:b.userId,origin:b.origin,deviceKey:b.deviceKey,cursor:Number(b.meta.materializedSyncCursor??b.meta.lastSyncCursor??0)};}finally{db.close();}},canWaitForStudyAppend:r5CanWaitForStudyAppend,cardPairTypes:['official-card-bootstrap','draft-card-create','draft-card-delete','draft-card-promote'],pairEventTypes:[...PAIR_EVENT_TYPES],eventOnlyTypes:[...EVENT_ONLY_TYPES,'activity:event:study-encounter','interaction:event:card-study','standard:event','standard:rating_correction','ai:event'],singleRowTypes:['draft:card_content:upsert','standard:learning_sessions:insert','card_learning_metadata:upsert','learning_situations:upsert','learning_alternatives:upsert','card_classification:upsert','card_local_overrides:upsert'],runSync,getReport:()=>clone(state.report),getLastReceipt:()=>clone(state.lastReceipt)});
   window.WLPCanonicalForegroundSync=publicApi;
   window.WLPCanonicalAutoSyncCanary=publicApi;
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();

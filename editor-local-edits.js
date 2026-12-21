@@ -9,7 +9,15 @@
   const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const isAdmin = () => localStorage.getItem(WLP_UI_ROLE_KEY) === 'admin' || sessionStorage.getItem(WLP_UI_SESSION_ADMIN_KEY) === 'admin';
   const readOverrides = () => { try { const v=JSON.parse(localStorage.getItem(LOCAL_OVERRIDES_KEY)||'{}'); return v&&typeof v==='object'&&!Array.isArray(v)?v:{}; } catch { return {}; } };
-  const writeOverrides = value => localStorage.setItem(LOCAL_OVERRIDES_KEY, JSON.stringify(value, null, 2));
+  const capture = (master,edit=null) => Object.assign(Object.fromEntries(FIELDS.map(k=>[k,String(edit&&Object.prototype.hasOwnProperty.call(edit,k)?edit[k]??'':master?.[k]??'')])),{__noteLineBreaks:Boolean(edit?.__noteLineBreaks)});
+  const context = async () => {const api=window.WLPCanonicalForegroundSync;if(!api?.readLocalEditContext||!api?.saveLocalEdit)throw Error('Please reload WLP online to use the new card editor.');return api.readLocalEditContext();};
+  const saveIntent = async ({wid,kind,base,desired,master,existing,opened}) => {
+    const api=window.WLPCanonicalForegroundSync;
+    if(!api?.saveLocalEdit||!opened)throw Error('Open this card while signed in to your WLP account before saving.');
+    return api.saveLocalEdit({wid,kind,base,desired,official:capture(master),baseHadOverride:Boolean(existing),baseUpdatedAt:String(existing?.updatedAt||''),cache:existing,context:opened});
+  };
+  function message(text,error=false){const success=$('local-edit-success'),copy=$('local-edit-success-copy')||success?.querySelector('span');if(success&&copy){success.hidden=false;copy.textContent=text;const title=success.querySelector('strong');if(title)title.textContent=error?'Card change not saved':'Card changes';return;}const toast=$('editor-toast');if(toast){toast.textContent=text;toast.hidden=false;clearTimeout(message.timer);message.timer=setTimeout(()=>{toast.hidden=true;},6500);}}
+
   const readDraftCount = () => { try { const v=JSON.parse(localStorage.getItem(LOCAL_ADDITIONS_KEY)||'[]'); return Array.isArray(v)?v.filter(x=>x&&typeof x==='object'&&String(x.Word||'').trim()).length:0; } catch { return 0; } };
   const formatDate = value => { const d=new Date(value); if(Number.isNaN(d.getTime())) return ''; return d.toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'}); };
 
@@ -164,6 +172,7 @@
   async function renderManage() {
     const list=$('local-edit-manage-list'), empty=$('local-edit-manage-empty'); if(!list||!empty) return;
     const overrides=readOverrides(); syncCountPill(overrides);
+    let opened=null;try{opened=await context();}catch(_){}
     const items=Object.entries(overrides).filter(([,v])=>v&&typeof v==='object'&&!Array.isArray(v));
     if(!items.length){list.innerHTML='';empty.hidden=false;return;}
     empty.hidden=true;
@@ -180,11 +189,13 @@
       return `<article class="draft-manage-card local-edit-card" data-word-id="${esc(wid)}"><div class="draft-manage-main"><div class="draft-manage-word">${esc(word)}</div><div class="draft-manage-meta">${esc(meta)}</div><div class="draft-manage-detail">${esc(detail)}</div><div class="local-edit-master-note"><span class="local-edit-state">Local Edit active</span></div></div><div class="draft-manage-actions"><a class="draft-manage-edit" href="./editor-local-edit.html?wid=${encodeURIComponent(wid)}&return=${encodeURIComponent('editor-local-edits.html')}">Edit</a><button class="draft-manage-delete" type="button" data-revert-local-edit="${esc(wid)}">Revert</button></div></article>`;
     }).join('');
     list.querySelectorAll('[data-revert-local-edit]').forEach(btn=>btn.addEventListener('click',async()=>{
-      if(!isAdmin())return; const wid=String(btn.dataset.revertLocalEdit||''); const current=readOverrides(); if(!current[wid])return;
-      const word=String(current[wid].Word||masterMap.get(wid)?.Word||`WID${wid}`).trim();
+      if(!isAdmin())return; const wid=String(btn.dataset.revertLocalEdit||''),existing=overrides[wid],master=masterMap.get(wid);if(!existing||!master){message('Open this card when its official version is available to revert.');return;}
+      const word=String(existing.Word||master.Word||`WID${wid}`).trim();
       const ok=await openWlpConfirm({detail:`${word} · WID${wid}`});
       if(!ok)return;
-      window.dispatchEvent(new CustomEvent('wlp-local-edit-core-changed',{detail:{kind:'revert',wid,source:'manage'}}));
+      btn.disabled=true;
+      try{await saveIntent({wid,kind:'revert',base:capture(master,existing),desired:capture(master),master,existing,opened});message('Revert saved on this device. It will sync when available.');}
+      catch(e){message(String(e.message||e),true);btn.disabled=false;}
     }));
   }
 
@@ -192,12 +203,13 @@
     const form=$('local-edit-form'); if(!form)return;
     const wid=String(new URLSearchParams(location.search).get('wid')||'').trim();
     const missing=$('local-edit-missing');
+    let opened=null;try{opened=await context();}catch(_){}
     let masterRow=null;
     try { masterRow=(await readMaster()).find(row=>String(row.WordID||'').trim()===wid)||null; } catch {}
     if(!masterRow){form.hidden=true;if(missing)missing.hidden=false;return;}
     if(missing)missing.hidden=true; form.hidden=false;
     const overrides=readOverrides(), existing=overrides[wid]&&typeof overrides[wid]==='object'?overrides[wid]:null;
-    const effective={...masterRow}; if(existing)FIELDS.forEach(field=>{if(Object.prototype.hasOwnProperty.call(existing,field))effective[field]=String(existing[field]??'');});
+    const effective=capture(masterRow,existing);
     FIELDS.forEach(field=>{const el=form.elements.namedItem(field);if(el)el.value=String(effective[field]||'');});
     window.WLPLearningHooks?.fillForm(form, window.WLPLearningHooks.getForMaster(wid));
     const noteControl=form.elements.namedItem('Note(s)');
@@ -207,34 +219,34 @@
     const revert=$('local-edit-revert'); if(revert)revert.hidden=!existing;
     syncEditNavigation(masterRow);
     installDiffPreviews(form,masterRow);
-    form.addEventListener('submit',event=>{
-      event.preventDefault(); if(!isAdmin())return;
-      const fd=new FormData(form), word=String(fd.get('Word')||'').trim(); if(!word){$('local-edit-word')?.focus();return;}
-      const latest=readOverrides(), previous=latest[wid]&&typeof latest[wid]==='object'?latest[wid]:null, next={updatedAt:new Date().toISOString()}; FIELDS.forEach(field=>{next[field]=String(fd.get(field)||'').trim();}); next.__noteLineBreaks=noteEditedByUser?/[\r\n]/.test(next['Note(s)']||''):Boolean(previous?.__noteLineBreaks);
-      const hasCanonicalDiff=FIELDS.some(field=>String(next[field]||'').trim()!==String(masterRow[field]||'').trim());
-      if(hasCanonicalDiff){
-        latest[wid]=next; writeOverrides(latest);
-      }
-      if(window.WLPLearningHooks) window.WLPLearningHooks.saveForMaster(wid, window.WLPLearningHooks.fromForm(form));
-      if(revert)revert.hidden=!hasCanonicalDiff;
-      const success=$('local-edit-success'); if(success)success.hidden=false; syncEditNavigation(masterRow);
-      const copy=$('local-edit-success-copy')||success?.querySelector('span');
-      if(hasCanonicalDiff){
-        if(copy)copy.textContent='Local Edit saved locally · syncing to your WLP account…';
-        window.dispatchEvent(new CustomEvent('wlp-local-edit-core-changed',{detail:{kind:'upsert',wid,source:'edit'}}));
-      } else if(previous){
-        if(copy)copy.textContent='Reverting Local Edit to the canonical Master in your WLP account…';
-        window.dispatchEvent(new CustomEvent('wlp-local-edit-core-changed',{detail:{kind:'revert',wid,source:'edit',returnHref:safeReturnContext().href}}));
-      } else if(copy){
-        copy.textContent='No Local Edit changes to sync. Learning Metadata changes, if any, are handled separately.';
-      }
+    let submitting=false;
+    const saveButton=form.querySelector('button[type="submit"]');
+    form.addEventListener('submit',async event=>{
+      event.preventDefault(); if(!isAdmin()||submitting)return;
+      const fd=new FormData(form),word=String(fd.get('Word')||'').trim();if(!word){$('local-edit-word')?.focus();return;}
+      const next={};FIELDS.forEach(field=>{next[field]=String(fd.get(field)||'').trim();});next.__noteLineBreaks=noteEditedByUser?/[\r\n]/.test(next['Note(s)']||''):Boolean(effective.__noteLineBreaks);
+      submitting=true;if(saveButton)saveButton.disabled=true;
+      try{
+        const result=await saveIntent({wid,kind:'upsert',base:effective,desired:next,master:masterRow,existing,opened});
+        // Learning Metadata has its own existing transport and is not included
+        // in the card-content three-way merge.
+        let metadataError='';
+        try{window.WLPLearningHooks?.saveForMaster(wid,window.WLPLearningHooks.fromForm(form));}catch(e){metadataError=' Learning Metadata could not be saved: '+String(e.message||e);}
+        syncEditNavigation(masterRow);
+        message((result.status==='queued'?'Card change saved on this device. It will sync automatically. Reopen this card to edit it again after sync.':'No card text changes to sync.')+metadataError);
+        if(result.status==='queued'){if(revert)revert.disabled=true;}
+        else if(saveButton)saveButton.disabled=false;
+      }catch(e){message(String(e.message||e),true);if(saveButton)saveButton.disabled=false;}
+      finally{submitting=false;}
     });
     revert?.addEventListener('click',async()=>{
-      if(!isAdmin())return; const latest=readOverrides(); if(!latest[wid])return;
-      const word=String(latest[wid].Word||masterRow.Word||`WID${wid}`).trim();
-      const ok=await openWlpConfirm({detail:`${word} · WID${wid}`});
-      if(!ok)return;
-      window.dispatchEvent(new CustomEvent('wlp-local-edit-core-changed',{detail:{kind:'revert',wid,source:'edit',returnHref:safeReturnContext().href}}));
+      if(!isAdmin()||submitting||!existing)return;
+      const word=String(existing.Word||masterRow.Word||`WID${wid}`).trim();
+      const ok=await openWlpConfirm({detail:`${word} · WID${wid}`});if(!ok)return;
+      submitting=true;revert.disabled=true;if(saveButton)saveButton.disabled=true;
+      try{await saveIntent({wid,kind:'revert',base:effective,desired:capture(masterRow),master:masterRow,existing,opened});message('Revert saved on this device. It will sync automatically.');}
+      catch(e){message(String(e.message||e),true);revert.disabled=false;if(saveButton)saveButton.disabled=false;}
+      finally{submitting=false;}
     });
   }
 
