@@ -760,7 +760,7 @@
   function loadProjectionScript(name,apiName){
     if(autoProjectionLoads.has(name))return autoProjectionLoads.get(name);
     const promise=new Promise((resolve,reject)=>{
-      const url=new URL(name+'?v=20261215-official-auto-r2',autoProjectionBase);
+      const url=new URL(name+'?v=20261220-official-base-cache',autoProjectionBase);
       if(url.origin!==location.origin){reject(new Error('Unsafe projection script origin'));return;}
       const tag=document.createElement('script');tag.src=url.href;tag.dataset.wlpAutoOfficialProjection='1';
       tag.onload=()=>{if(window[apiName])resolve(window[apiName]);else reject(new Error('Projection API missing: '+name));};

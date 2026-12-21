@@ -43,13 +43,23 @@
     r.onblocked=()=>reject(new Error('Isolated projection DB blocked by another tab'));
   });}
   async function getActive(db){const tx=db.transaction(META,'readonly'),data=await req(tx.objectStore(META).get(ACTIVE));return data?.value||null;}
-  function checkEntry(entry,kind,seenIds,seenWids){
+  function checkEntry(entry,kind,seenIds,seenWids,allowAccountEdits=false){
     assert(entry&&typeof entry==='object'&&entry.kind===kind,`${kind} entry shape invalid`);
     const id=String(entry.cardId||'');
     assert(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id),`Invalid Card ID ${id}`);
     assert(entry.card?.card_id===id&&entry.baseContent?.card_id===id&&entry.effectiveContent?.card_id===id,`Card/content ID mismatch ${id}`);
     assert(!seenIds.has(id),`Duplicate Card ID ${id}`);seenIds.add(id);
-    assert(entry.localOverride===null,`Active Canonical Local Override requires separate P1 design (${id})`);
+    if(entry.localOverride!==null){
+      assert(allowAccountEdits && kind==='official',`Unexpected account edit (${id})`);
+      const o=entry.localOverride;
+      assert(o && o.card_id===id && Number(o.legacy_word_id)===Number(entry.card.word_id) && !o.deleted_at && Number.isSafeInteger(o.revision) && o.revision>=1 && /^[a-f0-9]{64}$/i.test(o.base_official_content_hash||''),`Invalid account edit identity (${id})`);
+    }
+    if(allowAccountEdits)for(const field of ['word','ipa','part_of_speech','definition','synonyms','example_sentence','notes','category','source']){
+      const override=entry.localOverride;
+      assert(typeof entry.baseContent[field]==='string' && typeof entry.effectiveContent[field]==='string',`Invalid card text ${id} ${field}`);
+      const expected=override && Object.prototype.hasOwnProperty.call(override,field)?override[field]:entry.baseContent[field];
+      assert(typeof expected==='string' && entry.effectiveContent[field]===expected,`Invalid effective card text ${id} ${field}`);
+    }
     assert(entry.card.status===(kind==='official'?'active':'draft'),`Unexpected status ${id}`);
     assert(entry.card.origin_kind===(kind==='official'?'official':'personal'),`Unexpected origin kind ${id}`);
     if(kind==='official'){
@@ -96,14 +106,22 @@
     const official=data.officialCards||[],drafts=data.draftCards||[],ids=new Set(),wids=new Set();
     assert(Array.isArray(official)&&official.length>=6660,'Canonical Official count dropped below 6,660; manual reconciliation required');
     assert(Array.isArray(drafts)&&data.summary?.officialCardCount===official.length&&data.summary?.draftCardCount===drafts.length&&data.summary?.activeCardCount===official.length+drafts.length,'Cloud counts do not match entries');
-    assert(Number(data.summary?.activeCanonicalLocalEditCount)===0,'Active Canonical overrides need separate merge support; blocked');
-    for(const e of official)checkEntry(e,'official',ids,wids);
-    for(const e of drafts)checkEntry(e,'draft',ids,wids);
+    for(const e of official)checkEntry(e,'official',ids,wids,true);
+    for(const e of drafts)checkEntry(e,'draft',ids,wids,true);
+    const accountEdits=official.filter(e=>e.localOverride!==null).length;
+    assert(Number(data.summary?.activeCanonicalLocalEditCount)===accountEdits,'Cloud account edit count does not match entries');
     assert(wids.has(7111)&&wids.has(7112),'Promoted Official canary WIDs absent');
     const w4120=official.find(x=>x.card.word_id===4120);
-    assert(w4120&&/voca_0123/.test(String(w4120.effectiveContent.source||''))&&String(w4120.effectiveContent.notes||'').length>100,'WID4120 merged data missing');
+    assert(w4120&&/voca_0123/.test(String(w4120.baseContent.source||''))&&String(w4120.baseContent.notes||'').length>100,'WID4120 merged data missing');
     if(cursor===EXPECTED.cursor)assert(data.libraryManifestHash===EXPECTED.libraryManifestHash&&data.sourceCanonicalManifestHash===EXPECTED.sourceCanonicalManifestHash,'Cursor 614 manifest mismatch with approved P0');
-    return {count:official.length,cursor,checks:{wid4120:true},wids};
+    return {count:official.length,cursor,checks:{wid4120:true},wids,accountEdits};
+  }
+  // Official storage is a base-card cache, not a personal-edit store. Keep the
+  // authenticated source manifest as provenance; never write the account layer.
+  function officialBaseLibrary(library){
+    return {...library,officialCards:library.officialCards.map(entry=>entry.localOverride===null?entry:{
+      ...entry,effectiveContent:{...entry.baseContent},localOverride:null
+    })};
   }
   function openExistingOutbox(){return new Promise((resolve,reject)=>{
     const r=indexedDB.open('wlp-cloud-v1',1);let newlyCreated=false;
@@ -140,8 +158,9 @@
   async function inspectCloud(){
     const reader=window.WLPCanonicalLibraryShadowReader;
     assert(reader?.read&&reader?.boundary,'Verified read-only Canonical Library bridge not available');
-    const {library,accountKey}=await reader.read();
-    const checked=inspectCloudLibrary(library);
+    const {library:source,accountKey}=await reader.read();
+    const checked=inspectCloudLibrary(source);
+    const library=officialBaseLibrary(source);
     let db;let before=null;
     try{db=await openDb();before=await getActive(db);}finally{db?.close();}
     assertAccountBinding(before,accountKey);
@@ -222,7 +241,7 @@
         if((current?.generation||null)!==(prev?.generation||null)){
           failed=new Error('Another tab updated the active projection; nothing was activated');tx.abort();return;
         }
-        store.put({key:ACTIVE,value:{generation,count:inspected.data.officialCards.length,cursor:inspected.checks?.cursor??614,fileHash:inspected.fileHash,libraryManifestHash:inspected.data.libraryManifestHash,sourceCanonicalManifestHash:inspected.data.sourceCanonicalManifestHash,authorityKey:EXPECTED.candidateKey,accountKey:inspected.accountKey||prev?.accountKey||null,source:inspected.source||'manual-p1a',installedAt:new Date().toISOString()}});
+        store.put({key:ACTIVE,value:{generation,count:inspected.data.officialCards.length,cursor:inspected.checks?.cursor??614,fileHash:inspected.fileHash,libraryManifestHash:inspected.data.libraryManifestHash,sourceCanonicalManifestHash:inspected.data.sourceCanonicalManifestHash,authorityKey:EXPECTED.candidateKey,accountKey:inspected.accountKey||prev?.accountKey||null,source:inspected.source||'manual-p1a',projectionKind:inspected.source==='cloud'?'official-base-v1':'fixed-historical-p0',protectedAccountEdits:inspected.checks?.accountEdits??0,installedAt:new Date().toISOString()}});
       };
       tx.oncomplete=resolve;
       tx.onabort=()=>reject(failed||tx.error||new Error('Activation failed'));
@@ -300,33 +319,24 @@
     const url=URL.createObjectURL(new Blob([JSON.stringify(record,null,2)+'\n'],{type:'application/json'}));
     const a=document.createElement('a');a.href=url;a.download='p1b-audit.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
   }
-  // Headless use is restricted to the existing verified Cloud-origin projection.
-  // Review receipts are generation-bound; never invalidate a decision that a reader still needs.
-  // A legacy local edit is never deleted, merged or written by this installer.
-  // A discrepancy that existed against the SAME prior Official field is not a
-  // new conflict introduced by this generation. A changed Official field that
-  // disagrees with a local edit still requires explicit review (fail closed).
+  // The Official-only cache never writes or discards a browser edit. An edit
+  // differing from Official text is not an error for publishing that text.
+  // Keep identity/shape and concurrent-map guards; actual content reconciliation
+  // belongs to the account edit path, not to an Official cache transaction.
   function assertLegacyEditsCompatible(cards,priorEntries,raw){
-    assert(localStorage.getItem('wlp:local-overrides:v1')===raw,'Legacy Local Edit map changed during refresh; retry later');
+    assert(localStorage.getItem('wlp:local-overrides:v1')===raw,'Local edits changed during vocabulary refresh; retry after saving');
     const overrides=raw===null?{}:JSON.parse(raw);
-    assert(overrides&&typeof overrides==='object'&&!Array.isArray(overrides),'Legacy Local Edit map is invalid');
+    assert(overrides&&typeof overrides==='object'&&!Array.isArray(overrides),'Local Edit map is invalid');
     const fields={'Word':'word','IPA':'ipa','Part of Speech':'part_of_speech','Definition':'definition','Synonym(s)':'synonyms','Example Sentence':'example_sentence','Note(s)':'notes','Category':'category','Source':'source'};
     const byWid=new Map(cards.map(e=>[String(e.card.word_id),e]));
     let retained=0;
     for(const [wid,old] of Object.entries(overrides)){
-      const entry=byWid.get(wid),content=entry?.effectiveContent;
-      assert(content&&old&&typeof old==='object'&&!Array.isArray(old),'Legacy Local Edit identity needs review');
-      let differs=false;
+      const entry=byWid.get(wid),content=entry?.baseContent;
+      assert(content&&old&&typeof old==='object'&&!Array.isArray(old),`Local edit WID${wid} has no matching Official card; review before refreshing`);
       for(const [field,key] of Object.entries(fields))if(Object.prototype.hasOwnProperty.call(old,field)){
-        const message=`Legacy Local Edit WID${wid} ${field} needs explicit review before a new projection generation`;
-        assert(typeof old[field]==='string'&&typeof content[key]==='string',message);
-        if(old[field]===content[key])continue;
-        const prior=priorEntries?.get(entry.cardId);
-        assert(prior?.kind==='official'&&prior.cardId===entry.cardId&&prior.card?.card_id===entry.cardId&&String(prior.card?.word_id)===wid&&prior.card?.legacy_key===entry.card.legacy_key&&prior.effectiveContent?.card_id===entry.cardId&&prior.localOverride===null,message);
-        assert(typeof prior.effectiveContent[key]==='string'&&prior.effectiveContent[key]===content[key],message);
-        differs=true;
+        assert(typeof old[field]==='string'&&typeof content[key]==='string',`Invalid local edit field WID${wid} ${field}`);
       }
-      if(differs)retained++;
+      if(Object.entries(fields).some(([field,key])=>Object.prototype.hasOwnProperty.call(old,field)&&old[field]!==content[key]))retained++;
     }
     return retained;
   }
@@ -349,7 +359,7 @@
         assertLegacyEditsCompatible(inspected.data.officialCards,candidate.priorEntries,legacyRaw);
       });
       assert(state.lastReport?.status==='PASS'&&state.lastReport.cursor===pin.cursor,'Projection activation did not return a verified receipt');
-      return {...state.lastReport,retainedLegacyEdits};
+      return {...state.lastReport,retainedLegacyEdits,protectedAccountEdits:candidate.checks.accountEdits};
     }});
     return;
   }
